@@ -25,7 +25,9 @@ private const val PROMPTS_COLLECTION = "prompts"
  * Firestore repository bound strictly to the provisioned named database
  * (R.string.firestore_database_id) and scoped per authenticated UID.
  */
-class PromptRepository(private val db: FirebaseFirestore) {
+class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
+
+    override val isLocalOnly: Boolean = false
 
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
@@ -44,7 +46,7 @@ class PromptRepository(private val db: FirebaseFirestore) {
      * Real-time stream of prompts owned by the signed-in user.
      * Query includes whereEqualTo("userId", uid) to match firestore.rules `allow list`.
      */
-    fun observePrompts(expectedUid: String): Flow<List<PromptItem>> = flow {
+    override fun observePrompts(expectedUid: String): Flow<List<PromptItem>> = flow {
         val uid = expectedUid.takeIf { it.isNotBlank() } ?: requireUserId()
         emitAll(
             db.collection(PROMPTS_COLLECTION)
@@ -69,7 +71,7 @@ class PromptRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    suspend fun createPrompt(
+    override suspend fun createPrompt(
         title: String,
         category: PromptCategory,
         promptText: String,
@@ -118,7 +120,7 @@ class PromptRepository(private val db: FirebaseFirestore) {
      * Edit Prompt path: mutates ONLY wording/metadata fields.
      * Never overwrites `lastOutput`, `lastLatencyMs`, or `userId`.
      */
-    suspend fun updatePrompt(
+    override suspend fun updatePrompt(
         promptId: String,
         title: String,
         category: PromptCategory,
@@ -167,7 +169,7 @@ class PromptRepository(private val db: FirebaseFirestore) {
      * Save Snapshot path (atomic partial update): mutates ONLY `lastOutput`, `lastLatencyMs`,
      * and `updatedAt`. Never overwrites prompt wording, category, version notes, or rating.
      */
-    suspend fun saveSnapshot(
+    override suspend fun saveSnapshot(
         promptId: String,
         output: String,
         latencyMs: Int,
@@ -197,7 +199,7 @@ class PromptRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deletePrompt(promptId: String): Result<Unit> {
+    override suspend fun deletePrompt(promptId: String): Result<Unit> {
         var docPath = "$PROMPTS_COLLECTION/$promptId"
         return try {
             requireUserId()

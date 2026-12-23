@@ -31,8 +31,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -72,16 +74,18 @@ import com.example.data.model.EvalRunState
 import com.example.data.model.PromptItem
 import com.example.data.network.GeminiEvalException
 import com.example.data.network.GeminiEvalService
-import com.example.data.repository.PromptRepository
+import com.example.data.repository.PromptDataSource
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.CategoryBadge
 import com.example.ui.components.FrostedBentoCard
+import com.example.ui.components.GuestModeBadge
 import com.example.ui.components.LatencyBadge
 import com.example.ui.components.RatingBadge
 import com.example.ui.components.VersionTag
 import com.example.ui.theme.CardHairline
 import com.example.ui.theme.IndigoPrimary
+import com.example.ui.theme.IndigoSoftContainer
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.InkTertiary
@@ -109,9 +113,11 @@ data class TestBenchUiState(
 
 class TestBenchViewModel(
     initialPrompt: PromptItem,
-    private val repository: PromptRepository,
-    private val evalService: GeminiEvalService,
+    private val repository: PromptDataSource,
+    private val evalService: GeminiEvalService?,
 ) : ViewModel() {
+
+    val isGuestMode: Boolean get() = repository.isLocalOnly || evalService == null
 
     private val _uiState = MutableStateFlow(TestBenchUiState(prompt = initialPrompt))
     val uiState: StateFlow<TestBenchUiState> = _uiState.asStateFlow()
@@ -121,6 +127,11 @@ class TestBenchViewModel(
     }
 
     fun runPrompt(onMessage: (String) -> Unit) {
+        val service = evalService
+        if (service == null || repository.isLocalOnly) {
+            onMessage("Sign in with Google to run live Gemini evaluations.")
+            return
+        }
         val current = _uiState.value
         if (current.runState is EvalRunState.Loading || current.runState is EvalRunState.Streaming) {
             return
@@ -129,7 +140,7 @@ class TestBenchViewModel(
         _uiState.update { it.copy(runState = EvalRunState.Loading) }
         viewModelScope.launch {
             try {
-                val completion = evalService.runEvaluation(
+                val completion = service.runEvaluation(
                     promptText = current.prompt.promptText,
                     testInput = current.testInput,
                     onChunk = { accumulated, elapsedMs ->
@@ -208,9 +219,21 @@ class TestBenchViewModel(
                 }
             }
             result.onSuccess {
-                onSuccess("Snapshot saved ($latency ms).")
+                onSuccess(
+                    if (repository.isLocalOnly) {
+                        "Local snapshot saved ($latency ms)."
+                    } else {
+                        "Snapshot saved ($latency ms)."
+                    },
+                )
             }.onFailure { err ->
-                onError(friendlyFirestoreMessage(err, "Failed to save snapshot."))
+                onError(
+                    if (repository.isLocalOnly) {
+                        "Failed to save local snapshot."
+                    } else {
+                        friendlyFirestoreMessage(err, "Failed to save snapshot.")
+                    },
+                )
             }
         }
     }
@@ -220,8 +243,11 @@ class TestBenchViewModel(
 @Composable
 fun TestBenchScreen(
     viewModel: TestBenchViewModel,
+    isGuestMode: Boolean,
+    isUpgradeBusy: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onNavigateBack: () -> Unit,
+    onSignInToRunClick: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -364,77 +390,157 @@ fun TestBenchScreen(
                         }
                     }
 
-                    // Test Input + Full-width Indigo Run Prompt Button
-                    FrostedBentoCard(
-                        modifier = Modifier.fillMaxWidth(),
-                        cornerRadius = 24.dp,
-                        contentPadding = 16.dp,
-                    ) {
-                        Text(
-                            text = "Test Input (Optional)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = InkPrimary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = state.testInput,
-                            onValueChange = viewModel::onTestInputChange,
+                    // Test Input + Full-width Indigo Run Prompt Button (or Guest AI sign-in gate)
+                    if (isGuestMode) {
+                        FrostedBentoCard(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("test_input_field"),
-                            placeholder = {
-                                Text(
-                                    text = "Paste sample code, context, or user text…",
-                                    color = InkTertiary,
-                                )
-                            },
-                            minLines = 3,
-                            maxLines = 6,
-                            enabled = !isRunning,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = SolidCardWhite,
-                                unfocusedContainerColor = SolidCardWhite.copy(alpha = 0.85f),
-                                focusedBorderColor = IndigoPrimary,
-                                unfocusedBorderColor = CardHairline,
-                            ),
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(
-                            onClick = { viewModel.runPrompt(onMessage = onShowMessage) },
-                            enabled = !isRunning,
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = IndigoPrimary,
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(52.dp)
-                                .testTag("run_prompt_button"),
+                                .testTag("guest_ai_gate_card"),
+                            cornerRadius = 24.dp,
+                            contentPadding = 18.dp,
                         ) {
-                            if (isRunning) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp,
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = if (state.runState is EvalRunState.Streaming) "Streaming response…" else "Running prompt…",
-                                    style = MaterialTheme.typography.labelLarge,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = stringResource(R.string.run_prompt),
-                                    style = MaterialTheme.typography.labelLarge,
-                                )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(IndigoSoftContainer),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = null,
+                                        tint = IndigoPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    GuestModeBadge()
+                                    Text(
+                                        text = stringResource(R.string.guest_ai_gate_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = InkPrimary,
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = stringResource(R.string.guest_ai_gate_message),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary,
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Button(
+                                onClick = onSignInToRunClick,
+                                enabled = !isUpgradeBusy,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = InkPrimary,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("guest_gate_sign_in_button"),
+                            ) {
+                                if (isUpgradeBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(R.string.sign_in_google),
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        FrostedBentoCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 24.dp,
+                            contentPadding = 16.dp,
+                        ) {
+                            Text(
+                                text = "Test Input (Optional)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = InkPrimary,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = state.testInput,
+                                onValueChange = viewModel::onTestInputChange,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("test_input_field"),
+                                placeholder = {
+                                    Text(
+                                        text = "Paste sample code, context, or user text…",
+                                        color = InkTertiary,
+                                    )
+                                },
+                                minLines = 3,
+                                maxLines = 6,
+                                enabled = !isRunning,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = SolidCardWhite,
+                                    unfocusedContainerColor = SolidCardWhite.copy(alpha = 0.85f),
+                                    focusedBorderColor = IndigoPrimary,
+                                    unfocusedBorderColor = CardHairline,
+                                ),
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = { viewModel.runPrompt(onMessage = onShowMessage) },
+                                enabled = !isRunning,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = IndigoPrimary,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("run_prompt_button"),
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = if (state.runState is EvalRunState.Streaming) "Streaming response…" else "Running prompt…",
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(R.string.run_prompt),
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                }
                             }
                         }
                     }

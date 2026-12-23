@@ -32,4 +32,22 @@
     <string name="cd_sign_out">Sign out</string>
     <string name="cd_copy_output">Copy output</string>
     <string name="cd_app_mark">PromptVault AI emblem</string>
+    <string name="continue_as_guest">Continue as Guest</string>
+    <string name="auth_guest_helper">Try locally on this device — no Google account needed.</string>
+    <string name="guest_mode_badge">Guest Mode — Local Only</string>
+    <string name="sign_in_to_sync">Sign in to Sync</string>
+    <string name="guest_sync_banner_title">Prompts stay on this device</string>
+    <string name="guest_sync_banner_subtitle">Sign in with Google for cloud backup &amp; live Gemini runs.</string>
+    <string name="exit_guest_title">Exit Guest Mode?</string>
+    <string name="exit_guest_message">Your local guest prompts stay saved on this device until you discard or import them.</string>
+    <string name="exit_guest_confirm">Exit Guest</string>
+    <string name="cd_exit_guest">Exit Guest Mode</string>
+    <string name="guest_ai_gate_title">Sign in with Google to run live Gemini evaluations</string>
+    <string name="guest_ai_gate_message">Live model streaming and latency benchmarks require a signed-in account. You can still inspect saved snapshots and manage local prompts in Guest Mode.</string>
+    <string name="guest_upgrade_title">Sign in with Google</string>
+    <string name="guest_upgrade_message">You have %1$d local prompt(s) in Guest Mode. Choose how to handle them after you sign in:</string>
+    <string name="guest_upgrade_discard">Discard Guest data &amp; sign in</string>
+    <string name="guest_upgrade_import">Import local prompts to account</string>
+    <string name="guest_upgrade_note">Nothing is wiped or uploaded until Google Sign-In succeeds.</string>
+    <string name="guest_upgrade_importing">Importing local prompts…</string>
 </resources>

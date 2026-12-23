@@ -60,7 +60,7 @@ import com.example.R
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptFormValidator
 import com.example.data.model.PromptItem
-import com.example.data.repository.PromptRepository
+import com.example.data.repository.PromptDataSource
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.FrostedBentoCard
@@ -94,7 +94,7 @@ data class PromptFormUiState(
 }
 
 class PromptFormViewModel(
-    private val repository: PromptRepository,
+    private val repository: PromptDataSource,
     initialPrompt: PromptItem?,
 ) : ViewModel() {
 
@@ -174,9 +174,21 @@ class PromptFormViewModel(
 
             _uiState.update { it.copy(isSaving = false) }
             result.onSuccess {
-                onSuccess(if (current.isEditMode) "Prompt updated." else "Prompt saved to vault.")
+                val msg = when {
+                    current.isEditMode && repository.isLocalOnly -> "Local prompt updated."
+                    current.isEditMode -> "Prompt updated."
+                    repository.isLocalOnly -> "Saved locally in Guest Mode."
+                    else -> "Prompt saved to vault."
+                }
+                onSuccess(msg)
             }.onFailure { err ->
-                onError(friendlyFirestoreMessage(err, "Failed to save prompt."))
+                onError(
+                    if (repository.isLocalOnly) {
+                        "Failed to save local prompt. Please check inputs and try again."
+                    } else {
+                        friendlyFirestoreMessage(err, "Failed to save prompt.")
+                    },
+                )
             }
         }
     }
@@ -186,6 +198,7 @@ class PromptFormViewModel(
 @Composable
 fun PromptFormScreen(
     viewModel: PromptFormViewModel,
+    isGuestMode: Boolean,
     snackbarHostState: SnackbarHostState,
     onNavigateBack: () -> Unit,
     onSaved: (message: String) -> Unit,
@@ -250,10 +263,10 @@ fun PromptFormScreen(
                             color = InkPrimary,
                         )
                         Text(
-                            text = if (state.isEditMode) {
-                                "Saved snapshots stay intact when editing wording"
-                            } else {
-                                "Store template metadata & rating"
+                            text = when {
+                                isGuestMode -> "Guest Mode — saved locally on this device"
+                                state.isEditMode -> "Saved snapshots stay intact when editing wording"
+                                else -> "Store template metadata & rating"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = InkSecondary,

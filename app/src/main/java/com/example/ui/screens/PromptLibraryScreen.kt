@@ -72,7 +72,7 @@ import com.example.R
 import com.example.data.model.LibraryFilter
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptLibraryState
-import com.example.data.repository.PromptRepository
+import com.example.data.repository.PromptDataSource
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.CategoryBadge
@@ -80,6 +80,8 @@ import com.example.ui.components.ConfirmActionDialog
 import com.example.ui.components.FilterPillChip
 import com.example.ui.components.FloatingCreateDock
 import com.example.ui.components.FrostedBentoCard
+import com.example.ui.components.GuestModeBadge
+import com.example.ui.components.GuestModeSyncBanner
 import com.example.ui.components.LatencyBadge
 import com.example.ui.components.RatingBadge
 import com.example.ui.components.VersionTag
@@ -106,7 +108,7 @@ import kotlinx.coroutines.launch
 
 class PromptLibraryViewModel(
     private val userId: String,
-    private val repository: PromptRepository,
+    private val repository: PromptDataSource,
 ) : ViewModel() {
 
     val libraryState: StateFlow<PromptLibraryState> = repository.observePrompts(userId)
@@ -166,11 +168,14 @@ class PromptLibraryViewModel(
 fun PromptLibraryScreen(
     viewModel: PromptLibraryViewModel,
     userEmail: String?,
+    isGuestMode: Boolean,
+    isUpgradeBusy: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onCreatePrompt: () -> Unit,
     onEditPrompt: (PromptItem) -> Unit,
     onTestPrompt: (PromptItem) -> Unit,
     onSignOutClick: () -> Unit,
+    onSignInToSyncClick: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
@@ -204,11 +209,11 @@ fun PromptLibraryScreen(
 
     if (showSignOutDialog) {
         ConfirmActionDialog(
-            title = stringResource(R.string.sign_out_title),
-            message = stringResource(R.string.sign_out_message),
-            confirmLabel = stringResource(R.string.sign_out),
+            title = stringResource(if (isGuestMode) R.string.exit_guest_title else R.string.sign_out_title),
+            message = stringResource(if (isGuestMode) R.string.exit_guest_message else R.string.sign_out_message),
+            confirmLabel = stringResource(if (isGuestMode) R.string.exit_guest_confirm else R.string.sign_out),
             isDestructive = false,
-            confirmTestTag = "confirm_sign_out_button",
+            confirmTestTag = if (isGuestMode) "confirm_exit_guest_button" else "confirm_sign_out_button",
             onDismiss = { showSignOutDialog = false },
             onConfirm = {
                 showSignOutDialog = false
@@ -250,7 +255,10 @@ fun PromptLibraryScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             Text(
                                 text = stringResource(R.string.library_title),
                                 style = MaterialTheme.typography.displaySmall,
@@ -258,14 +266,18 @@ fun PromptLibraryScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = userEmail?.takeIf { it.isNotBlank() }
-                                    ?: stringResource(R.string.library_subtitle),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = InkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            if (isGuestMode) {
+                                GuestModeBadge()
+                            } else {
+                                Text(
+                                    text = userEmail?.takeIf { it.isNotBlank() }
+                                        ?: stringResource(R.string.library_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Surface(
                             shape = CircleShape,
@@ -274,16 +286,29 @@ fun PromptLibraryScreen(
                         ) {
                             IconButton(
                                 onClick = { showSignOutDialog = true },
-                                modifier = Modifier.testTag("sign_out_button"),
+                                enabled = !isUpgradeBusy,
+                                modifier = Modifier.testTag(
+                                    if (isGuestMode) "exit_guest_button" else "sign_out_button",
+                                ),
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = stringResource(R.string.cd_sign_out),
+                                    contentDescription = stringResource(
+                                        if (isGuestMode) R.string.cd_exit_guest else R.string.cd_sign_out,
+                                    ),
                                     tint = InkPrimary,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
                         }
+                    }
+
+                    if (isGuestMode) {
+                        GuestModeSyncBanner(
+                            onSignInClick = onSignInToSyncClick,
+                            isBusy = isUpgradeBusy,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                        )
                     }
 
                     // Search Bar

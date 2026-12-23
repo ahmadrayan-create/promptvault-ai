@@ -26,35 +26,33 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import com.example.R
-import com.example.data.repository.onGoogleSignInClicked
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.theme.CardHairline
@@ -69,14 +67,17 @@ import com.example.ui.theme.OnIndigoSoft
 
 @Composable
 fun AuthGateScreen(
-    onAuthSuccess: () -> Unit,
+    onGoogleSignInRequested: (
+        onStart: () -> Unit,
+        onError: (String) -> Unit,
+        onSettled: () -> Unit,
+    ) -> Unit,
+    onContinueAsGuest: () -> Unit,
+    isExternalBusy: Boolean = false,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val busy = isLoading || isExternalBusy
 
     AtmosphericBackground {
         Box(
@@ -201,25 +202,16 @@ fun AuthGateScreen(
                     Button(
                         onClick = {
                             errorMessage = null
-                            isLoading = true
-                            onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                scope = scope,
-                                onAuthSuccess = {
-                                    isLoading = false
-                                    onAuthSuccess()
-                                },
-                                onAuthError = { msg ->
+                            onGoogleSignInRequested(
+                                { isLoading = true },
+                                { msg ->
                                     isLoading = false
                                     errorMessage = msg
                                 },
-                                onAuthCancelled = {
-                                    isLoading = false
-                                },
+                                { isLoading = false },
                             )
                         },
-                        enabled = !isLoading,
+                        enabled = !busy,
                         shape = CircleShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = InkPrimary,
@@ -230,7 +222,7 @@ fun AuthGateScreen(
                             .height(54.dp)
                             .testTag("google_sign_in_button"),
                     ) {
-                        if (isLoading) {
+                        if (busy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
                                 color = Color.White,
@@ -254,6 +246,42 @@ fun AuthGateScreen(
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = onContinueAsGuest,
+                        enabled = !busy,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, CardHairline),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("continue_as_guest_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PersonOutline,
+                            contentDescription = null,
+                            tint = IndigoPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.continue_as_guest),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = IndigoPrimary,
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = stringResource(R.string.auth_guest_helper),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
