@@ -16,10 +16,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -225,6 +225,7 @@ fun PromptLibraryScreen(
                     hostState = snackbarHostState,
                     modifier = Modifier
                         .navigationBarsPadding()
+                        .imePadding()
                         .padding(bottom = 84.dp),
                 )
             },
@@ -239,7 +240,7 @@ fun PromptLibraryScreen(
                         .fillMaxSize()
                         .widthIn(max = 720.dp)
                         .align(Alignment.TopCenter)
-                        .statusBarsPadding(),
+                        .imePadding(),
                 ) {
                     // Editorial Header
                     Row(
@@ -362,20 +363,74 @@ fun PromptLibraryScreen(
                     ) { state ->
                         when (state) {
                             PromptLibraryState.Loading -> {
-                                Box(
+                                LazyColumn(
                                     modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center,
+                                    contentPadding = PaddingValues(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = 8.dp,
+                                        bottom = 112.dp,
+                                    ),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
-                                        CircularProgressIndicator(color = IndigoPrimary)
-                                        Text(
-                                            text = "Syncing your prompts…",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = InkSecondary,
-                                        )
+                                    items(3) {
+                                        FrostedBentoCard(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            cornerRadius = 22.dp,
+                                            contentPadding = 16.dp,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(72.dp)
+                                                        .height(22.dp)
+                                                        .clip(CircleShape)
+                                                        .background(CardHairline.copy(alpha = 0.55f)),
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(48.dp)
+                                                        .height(22.dp)
+                                                        .clip(CircleShape)
+                                                        .background(CardHairline.copy(alpha = 0.4f)),
+                                                )
+                                                Spacer(modifier = Modifier.weight(1f))
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(64.dp)
+                                                        .height(22.dp)
+                                                        .clip(CircleShape)
+                                                        .background(CardHairline.copy(alpha = 0.45f)),
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.height(14.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(0.68f)
+                                                    .height(20.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(CardHairline.copy(alpha = 0.6f)),
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(0.92f)
+                                                    .height(14.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(CardHairline.copy(alpha = 0.38f)),
+                                            )
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(0.55f)
+                                                    .height(14.dp)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(CardHairline.copy(alpha = 0.32f)),
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -119,6 +119,31 @@ private fun PromptVaultRoot() {
     }
 }
 
+private class VaultNavigationViewModel : androidx.lifecycle.ViewModel() {
+    var activeRoute by mutableStateOf<VaultRoute>(VaultRoute.Library)
+        private set
+    private var sessionCounter = 0
+
+    fun openLibrary() {
+        activeRoute = VaultRoute.Library
+    }
+
+    fun openCreateForm() {
+        sessionCounter += 1
+        activeRoute = VaultRoute.Form(prompt = null, sessionKey = "create_$sessionCounter")
+    }
+
+    fun openEditForm(prompt: PromptItem) {
+        sessionCounter += 1
+        activeRoute = VaultRoute.Form(prompt = prompt, sessionKey = "edit_${prompt.id}_$sessionCounter")
+    }
+
+    fun openTestBench(prompt: PromptItem) {
+        sessionCounter += 1
+        activeRoute = VaultRoute.TestBench(prompt = prompt, sessionKey = "test_${prompt.id}_$sessionCounter")
+    }
+}
+
 @Composable
 private fun AuthenticatedVaultShell(
     userId: String,
@@ -132,15 +157,19 @@ private fun AuthenticatedVaultShell(
     val repository = remember(context) { PromptRepository(context) }
     val evalService = remember(context) { GeminiEvalService(context.applicationContext) }
 
+    val navViewModel: VaultNavigationViewModel = viewModel(
+        key = "nav_$userId",
+        factory = viewModelFactory {
+            initializer { VaultNavigationViewModel() }
+        },
+    )
+
     val libraryViewModel: PromptLibraryViewModel = viewModel(
         key = "library_$userId",
         factory = viewModelFactory {
             initializer { PromptLibraryViewModel(userId, repository) }
         },
     )
-
-    var route by remember { mutableStateOf<VaultRoute>(VaultRoute.Library) }
-    var formSessionCounter by remember { mutableStateOf(0) }
 
     fun showMessage(msg: String) {
         scope.launch {
@@ -150,7 +179,7 @@ private fun AuthenticatedVaultShell(
     }
 
     AnimatedContent(
-        targetState = route,
+        targetState = navViewModel.activeRoute,
         transitionSpec = { fadeIn() togetherWith fadeOut() },
         label = "vault_route",
     ) { activeRoute ->
@@ -160,18 +189,9 @@ private fun AuthenticatedVaultShell(
                     viewModel = libraryViewModel,
                     userEmail = userEmail,
                     snackbarHostState = snackbarHostState,
-                    onCreatePrompt = {
-                        formSessionCounter += 1
-                        route = VaultRoute.Form(prompt = null, sessionKey = "create_$formSessionCounter")
-                    },
-                    onEditPrompt = { prompt ->
-                        formSessionCounter += 1
-                        route = VaultRoute.Form(prompt = prompt, sessionKey = "edit_${prompt.id}_$formSessionCounter")
-                    },
-                    onTestPrompt = { prompt ->
-                        formSessionCounter += 1
-                        route = VaultRoute.TestBench(prompt = prompt, sessionKey = "test_${prompt.id}_$formSessionCounter")
-                    },
+                    onCreatePrompt = navViewModel::openCreateForm,
+                    onEditPrompt = navViewModel::openEditForm,
+                    onTestPrompt = navViewModel::openTestBench,
                     onSignOutClick = onSignOut,
                     onShowMessage = ::showMessage,
                 )
@@ -187,9 +207,9 @@ private fun AuthenticatedVaultShell(
                 PromptFormScreen(
                     viewModel = formViewModel,
                     snackbarHostState = snackbarHostState,
-                    onNavigateBack = { route = VaultRoute.Library },
+                    onNavigateBack = navViewModel::openLibrary,
                     onSaved = { msg ->
-                        route = VaultRoute.Library
+                        navViewModel.openLibrary()
                         showMessage(msg)
                     },
                     onShowMessage = ::showMessage,
@@ -206,7 +226,7 @@ private fun AuthenticatedVaultShell(
                 TestBenchScreen(
                     viewModel = testViewModel,
                     snackbarHostState = snackbarHostState,
-                    onNavigateBack = { route = VaultRoute.Library },
+                    onNavigateBack = navViewModel::openLibrary,
                     onShowMessage = ::showMessage,
                 )
             }

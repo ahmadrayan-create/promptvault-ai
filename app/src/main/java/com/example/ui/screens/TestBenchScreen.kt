@@ -2,8 +2,12 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +20,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +31,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -46,8 +51,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
@@ -111,7 +120,7 @@ class TestBenchViewModel(
         _uiState.update { it.copy(testInput = value) }
     }
 
-    fun runPrompt(onError: (String) -> Unit) {
+    fun runPrompt(onMessage: (String) -> Unit) {
         val current = _uiState.value
         if (current.runState is EvalRunState.Loading || current.runState is EvalRunState.Streaming) {
             return
@@ -132,6 +141,9 @@ class TestBenchViewModel(
                             )
                         }
                     },
+                    onFallback = { fallbackModel ->
+                        onMessage("Primary model busy — switching to $fallbackModel.")
+                    },
                 )
                 _uiState.update {
                     it.copy(
@@ -149,15 +161,15 @@ class TestBenchViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GeminiEvalException) {
-                // Preserve previous output intact if a run fails!
+                // Preserve any previously saved or rendered output when a run fails.
                 _uiState.update {
                     it.copy(runState = EvalRunState.Error(e.message, isOffline = e.isOffline))
                 }
-                onError(e.message)
+                onMessage(e.message)
             } catch (e: Exception) {
-                val msg = e.localizedMessage?.take(160) ?: "Evaluation failed. Please try again."
+                val msg = "Evaluation failed. Please check connectivity and try again."
                 _uiState.update { it.copy(runState = EvalRunState.Error(msg)) }
-                onError(msg)
+                onMessage(msg)
             }
         }
     }
@@ -214,7 +226,10 @@ fun TestBenchScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
+    var previewExpanded by remember { mutableStateOf(true) }
+
     val isRunning = state.runState is EvalRunState.Loading || state.runState is EvalRunState.Streaming
+    val hasTelemetry = state.displayedLatencyMs != null || !state.displayedOutput.isNullOrBlank()
     val canSaveSnapshot = state.hasUnsavedSnapshot &&
         !state.displayedOutput.isNullOrBlank() &&
         state.displayedLatencyMs != null &&
@@ -240,11 +255,10 @@ fun TestBenchScreen(
                     .fillMaxSize()
                     .widthIn(max = 720.dp)
                     .padding(top = innerPadding.calculateTopPadding())
-                    .statusBarsPadding()
                     .navigationBarsPadding()
                     .imePadding(),
             ) {
-                // Header
+                // Top bar with back button, prompt title, and tinted category pill
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -270,19 +284,22 @@ fun TestBenchScreen(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(R.string.test_bench_title),
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = InkPrimary,
-                        )
-                        Text(
                             text = state.prompt.title,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = InkSecondary,
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = InkPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Text(
+                            text = stringResource(R.string.test_bench_title),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSecondary,
+                        )
                     }
-                    LatencyBadge(latencyMs = state.displayedLatencyMs)
+                    CategoryBadge(
+                        category = state.prompt.resolvedCategory(),
+                        modifier = Modifier.padding(end = 8.dp),
+                    )
                 }
 
                 Column(
@@ -292,53 +309,69 @@ fun TestBenchScreen(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    // Read-only prompt preview card
+                    // Collapsible read-only prompt preview card
                     FrostedBentoCard(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
                         cornerRadius = 24.dp,
-                        contentPadding = 18.dp,
+                        contentPadding = 16.dp,
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { previewExpanded = !previewExpanded }
+                                .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            CategoryBadge(category = state.prompt.resolvedCategory())
+                            Text(
+                                text = "Prompt template",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = InkPrimary,
+                            )
                             RatingBadge(rating = state.prompt.safeRating())
                             Spacer(modifier = Modifier.weight(1f))
                             VersionTag(versionNotes = state.prompt.versionNotes)
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "Prompt template (read-only)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = InkSecondary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(SubtleSurfaceTint, RoundedCornerShape(14.dp))
-                                .padding(12.dp),
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = state.prompt.promptText,
-                                    style = MonoCodeStyle,
-                                    color = InkPrimary,
+                            IconButton(
+                                onClick = { previewExpanded = !previewExpanded },
+                                modifier = Modifier.testTag("toggle_prompt_preview_button"),
+                            ) {
+                                Icon(
+                                    imageVector = if (previewExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = if (previewExpanded) "Collapse prompt preview" else "Expand prompt preview",
+                                    tint = InkSecondary,
                                 )
+                            }
+                        }
+                        AnimatedVisibility(visible = previewExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp)
+                                    .background(SubtleSurfaceTint, RoundedCornerShape(14.dp))
+                                    .padding(12.dp),
+                            ) {
+                                SelectionContainer {
+                                    Text(
+                                        text = state.prompt.promptText,
+                                        style = MonoCodeStyle,
+                                        color = InkPrimary,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // Test Input + Run Trigger
+                    // Test Input + Full-width Indigo Run Prompt Button
                     FrostedBentoCard(
                         modifier = Modifier.fillMaxWidth(),
                         cornerRadius = 24.dp,
-                        contentPadding = 18.dp,
+                        contentPadding = 16.dp,
                     ) {
                         Text(
-                            text = "Test Input (optional)",
+                            text = "Test Input (Optional)",
                             style = MaterialTheme.typography.labelLarge,
                             color = InkPrimary,
                         )
@@ -367,84 +400,46 @@ fun TestBenchScreen(
                             ),
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        Button(
+                            onClick = { viewModel.runPrompt(onMessage = onShowMessage) },
+                            enabled = !isRunning,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = IndigoPrimary,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .testTag("run_prompt_button"),
                         ) {
-                            Button(
-                                onClick = { viewModel.runPrompt(onError = onShowMessage) },
-                                enabled = !isRunning,
-                                shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = InkPrimary,
-                                    contentColor = Color.White,
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(50.dp)
-                                    .testTag("run_prompt_button"),
-                            ) {
-                                if (isRunning) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        color = Color.White,
-                                        strokeWidth = 2.dp,
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Running…")
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(stringResource(R.string.run_prompt))
-                                }
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    viewModel.saveSnapshot(
-                                        onSuccess = onShowMessage,
-                                        onError = onShowMessage,
-                                    )
-                                },
-                                enabled = canSaveSnapshot,
-                                shape = CircleShape,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (canSaveSnapshot) IndigoPrimary else CardHairline,
-                                ),
-                                modifier = Modifier
-                                    .height(50.dp)
-                                    .testTag("save_snapshot_button"),
-                            ) {
-                                if (state.isSavingSnapshot) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = IndigoPrimary,
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Outlined.BookmarkAdd,
-                                        contentDescription = null,
-                                        tint = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = stringResource(R.string.save_snapshot),
-                                        color = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
-                                        maxLines = 1,
-                                    )
-                                }
+                            if (isRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = if (state.runState is EvalRunState.Streaming) "Streaming response…" else "Running prompt…",
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.run_prompt),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
                             }
                         }
                     }
 
-                    // Error Banner
+                    // Error Banner (preserves prior output on screen)
                     val errState = state.runState as? EvalRunState.Error
                     AnimatedVisibility(visible = errState != null) {
                         errState?.let { err ->
@@ -478,51 +473,107 @@ fun TestBenchScreen(
                         }
                     }
 
-                    // Output Viewer Card
+                    // Live Telemetry Bar (shown when a run completes or a saved snapshot exists)
+                    AnimatedVisibility(visible = hasTelemetry) {
+                        FrostedBentoCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            cornerRadius = 20.dp,
+                            contentPadding = 12.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LatencyBadge(latencyMs = state.displayedLatencyMs)
+                                Spacer(modifier = Modifier.weight(1f))
+                                if (!state.displayedOutput.isNullOrBlank()) {
+                                    IconButton(
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(state.displayedOutput.orEmpty()))
+                                            onShowMessage("Output copied to clipboard.")
+                                        },
+                                        modifier = Modifier.testTag("copy_output_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ContentCopy,
+                                            contentDescription = stringResource(R.string.cd_copy_output),
+                                            tint = InkSecondary,
+                                            modifier = Modifier.size(19.dp),
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.saveSnapshot(
+                                            onSuccess = onShowMessage,
+                                            onError = onShowMessage,
+                                        )
+                                    },
+                                    enabled = canSaveSnapshot,
+                                    shape = CircleShape,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (canSaveSnapshot) IndigoPrimary else CardHairline,
+                                    ),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("save_snapshot_button"),
+                                ) {
+                                    if (state.isSavingSnapshot) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = IndigoPrimary,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.BookmarkAdd,
+                                            contentDescription = null,
+                                            tint = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = stringResource(R.string.save_snapshot),
+                                            color = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Selectable Plain-Text Output Card
                     FrostedBentoCard(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow)),
                         cornerRadius = 24.dp,
-                        contentPadding = 18.dp,
+                        contentPadding = 16.dp,
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = when {
+                                    state.runState is EvalRunState.Streaming -> "Streaming output…"
+                                    state.hasUnsavedSnapshot -> "Live output (unsaved)"
+                                    !state.displayedOutput.isNullOrBlank() -> "Saved snapshot"
+                                    else -> "Output"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = InkPrimary,
+                            )
+                            state.lastModelUsed?.let { model ->
                                 Text(
-                                    text = when {
-                                        state.runState is EvalRunState.Streaming -> "Streaming output…"
-                                        state.hasUnsavedSnapshot -> "Live output (unsaved)"
-                                        !state.displayedOutput.isNullOrBlank() -> "Saved snapshot"
-                                        else -> "Output"
-                                    },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = InkPrimary,
+                                    text = model,
+                                    style = MonoBadgeStyle,
+                                    color = InkSecondary,
                                 )
-                                state.lastModelUsed?.let { model ->
-                                    Text(
-                                        text = model,
-                                        style = MonoBadgeStyle,
-                                        color = InkSecondary,
-                                    )
-                                }
-                            }
-                            if (!state.displayedOutput.isNullOrBlank()) {
-                                IconButton(
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(state.displayedOutput.orEmpty()))
-                                        onShowMessage("Output copied to clipboard.")
-                                    },
-                                    modifier = Modifier.testTag("copy_output_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ContentCopy,
-                                        contentDescription = stringResource(R.string.cd_copy_output),
-                                        tint = InkSecondary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
                             }
                         }
 

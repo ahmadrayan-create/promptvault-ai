@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -59,6 +58,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.data.model.PromptCategory
+import com.example.data.model.PromptFormValidator
 import com.example.data.model.PromptItem
 import com.example.data.repository.PromptRepository
 import com.example.data.repository.friendlyFirestoreMessage
@@ -142,22 +142,14 @@ class PromptFormViewModel(
         val current = _uiState.value
         if (current.isSaving) return
 
-        val cleanTitle = current.title.trim()
-        val cleanPrompt = current.promptText.trim()
-        val titleError = when {
-            cleanTitle.isEmpty() -> "Title is required."
-            cleanTitle.length < PromptItem.MIN_TITLE_LEN ->
-                "Title must be at least ${PromptItem.MIN_TITLE_LEN} characters."
-            cleanTitle.length > PromptItem.MAX_TITLE_LEN ->
-                "Title must be at most ${PromptItem.MAX_TITLE_LEN} characters."
-            else -> null
-        }
-        val promptError = if (cleanPrompt.isEmpty()) "Prompt body cannot be empty." else null
-
-        if (titleError != null || promptError != null) {
-            _uiState.update { it.copy(titleError = titleError, promptError = promptError) }
+        val validation = PromptFormValidator.validate(current.title, current.promptText)
+        if (!validation.isValid) {
+            _uiState.update { it.copy(titleError = validation.titleError, promptError = validation.promptError) }
             return
         }
+
+        val cleanTitle = validation.cleanTitle
+        val cleanPrompt = validation.cleanPrompt
 
         _uiState.update { it.copy(isSaving = true) }
         viewModelScope.launch {
@@ -221,7 +213,6 @@ fun PromptFormScreen(
                     .fillMaxSize()
                     .widthIn(max = 720.dp)
                     .padding(top = innerPadding.calculateTopPadding())
-                    .statusBarsPadding()
                     .navigationBarsPadding()
                     .imePadding(),
             ) {

@@ -72,27 +72,60 @@ data class PromptItem(
     }
 }
 
+data class PromptFormValidationResult(
+    val titleError: String? = null,
+    val promptError: String? = null,
+    val cleanTitle: String = "",
+    val cleanPrompt: String = "",
+) {
+    val isValid: Boolean get() = titleError == null && promptError == null
+}
+
+object PromptFormValidator {
+    fun validate(title: String, promptText: String): PromptFormValidationResult {
+        val cleanTitle = title.trim()
+        val cleanPrompt = promptText.trim()
+        val titleError = when {
+            cleanTitle.isEmpty() -> "Title is required."
+            cleanTitle.length < PromptItem.MIN_TITLE_LEN ->
+                "Title must be at least ${PromptItem.MIN_TITLE_LEN} characters."
+            cleanTitle.length > PromptItem.MAX_TITLE_LEN ->
+                "Title must be at most ${PromptItem.MAX_TITLE_LEN} characters."
+            else -> null
+        }
+        val promptError = if (cleanPrompt.isEmpty()) "Prompt body cannot be empty." else null
+        return PromptFormValidationResult(
+            titleError = titleError,
+            promptError = promptError,
+            cleanTitle = cleanTitle,
+            cleanPrompt = cleanPrompt,
+        )
+    }
+}
+
 /**
- * Defensive manual deserialization tolerant to missing, null, or type-drifted optional fields
- * (e.g. legacy or manually edited Firestore documents).
+ * Pure map-to-domain deserialization tolerant to missing, null, or type-drifted optional fields.
  */
-fun DocumentSnapshot.toPromptItemSafe(): PromptItem {
-    val rawTitle = (get("title") as? String)?.trim().orEmpty()
-    val rawCategory = PromptCategory.fromRaw(get("category") as? String).label
-    val rawPrompt = (get("promptText") as? String)?.trim().orEmpty()
-    val rawVersion = (get("versionNotes") as? String)?.trim().orEmpty()
-    val rawRating = when (val value = get("rating")) {
+fun mapRawPromptFields(
+    id: String,
+    fields: Map<String, Any?>,
+    updatedAt: Timestamp? = null,
+): PromptItem {
+    val rawTitle = (fields["title"] as? String)?.trim().orEmpty()
+    val rawCategory = PromptCategory.fromRaw(fields["category"] as? String).label
+    val rawPrompt = (fields["promptText"] as? String)?.trim().orEmpty()
+    val rawVersion = (fields["versionNotes"] as? String)?.trim().orEmpty()
+    val rawRating = when (val value = fields["rating"]) {
         is Number -> PromptItem.clampRatingToHalfStep(value.toDouble())
         is String -> PromptItem.clampRatingToHalfStep(value.toDoubleOrNull() ?: PromptItem.DEFAULT_RATING)
         else -> PromptItem.DEFAULT_RATING
     }
-    val rawOutput = get("lastOutput") as? String
-    val rawLatency = (get("lastLatencyMs") as? Number)?.toInt()?.takeIf { it >= 0 }
-    val rawUpdatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    val rawOutput = fields["lastOutput"] as? String
+    val rawLatency = (fields["lastLatencyMs"] as? Number)?.toInt()?.takeIf { it >= 0 }
 
     return PromptItem(
         id = id,
-        userId = (get("userId") as? String).orEmpty(),
+        userId = (fields["userId"] as? String).orEmpty(),
         title = rawTitle.ifEmpty { "Untitled Prompt" },
         category = rawCategory,
         promptText = rawPrompt,
@@ -100,9 +133,18 @@ fun DocumentSnapshot.toPromptItemSafe(): PromptItem {
         rating = rawRating,
         lastOutput = rawOutput,
         lastLatencyMs = rawLatency,
-        updatedAt = rawUpdatedAt,
+        updatedAt = updatedAt,
     )
 }
+
+/**
+ * Defensive Firestore DocumentSnapshot deserialization delegating to [mapRawPromptFields].
+ */
+fun DocumentSnapshot.toPromptItemSafe(): PromptItem = mapRawPromptFields(
+    id = id,
+    fields = data ?: emptyMap(),
+    updatedAt = getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
+)
 
 sealed interface PromptLibraryState {
     data object Loading : PromptLibraryState

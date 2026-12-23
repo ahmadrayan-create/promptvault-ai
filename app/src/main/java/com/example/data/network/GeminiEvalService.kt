@@ -29,7 +29,7 @@ private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_PHRASES = listOf(
     "unavailable",
@@ -47,6 +47,70 @@ class GeminiEvalException(
     override val message: String,
     val isOffline: Boolean = false,
 ) : Exception(message)
+
+/**
+ * Pure, testable failover and error-mapping policy for GeminiEvalService.
+ */
+object GeminiFailoverPolicy {
+    fun buildPayload(promptText: String, testInput: String): String {
+        val trimmedPrompt = promptText.trim()
+        require(trimmedPrompt.isNotEmpty()) { "Prompt body cannot be empty." }
+        return buildString {
+            append(trimmedPrompt)
+            val trimmedInput = testInput.trim()
+            if (trimmedInput.isNotEmpty()) {
+                append("\n\n---\nTest Input:\n")
+                append(trimmedInput)
+            }
+        }
+    }
+
+    fun isTransientMessage(message: String?): Boolean {
+        val msg = message.orEmpty().lowercase()
+        if (msg.isEmpty()) return false
+        if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) {
+            return false
+        }
+        return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
+            TRANSIENT_PHRASES.any { it in msg }
+    }
+
+    fun isTransientFailure(e: Exception): Boolean = when (e) {
+        is RequestTimeoutException, is QuotaExceededException -> true
+        is ServerException -> isTransientMessage(e.message)
+        else -> false
+    }
+
+    fun validateOutput(rawText: String?): String {
+        if (rawText.isNullOrBlank()) {
+            throw GeminiEvalException("Model returned an empty response. Try refining your prompt.")
+        }
+        return rawText
+    }
+
+    fun mapToUserError(e: Exception): GeminiEvalException {
+        val raw = e.message.orEmpty().lowercase()
+        return when {
+            e is UnknownHostException || e is IOException || "unable to resolve host" in raw || "network" in raw ->
+                GeminiEvalException("Network error while reaching Gemini. Check connectivity and try again.", isOffline = true)
+
+            e is QuotaExceededException || "429" in raw || "quota" in raw || "rate limit" in raw ->
+                GeminiEvalException("Rate limit reached (429). Wait a moment and try again.")
+
+            "app check" in raw || "403" in raw || "401" in raw || "permission denied" in raw ->
+                GeminiEvalException("Access denied (401/403). Verify Firebase App Check and sign-in status.")
+
+            "400" in raw || "invalid argument" in raw ->
+                GeminiEvalException("Request rejected (400). Check prompt wording and try again.")
+
+            "500" in raw || "502" in raw || "503" in raw || "504" in raw || "unavailable" in raw || "overloaded" in raw ->
+                GeminiEvalException("Gemini service is temporarily busy (5xx). Please retry shortly.")
+
+            else ->
+                GeminiEvalException("Evaluation failed. Please check connectivity and try again.")
+        }
+    }
+}
 
 /**
  * Evaluates prompts through Firebase AI Logic (zero API keys, App Check attested).
@@ -86,9 +150,9 @@ class GeminiEvalService(
         promptText: String,
         testInput: String,
         onChunk: (accumulatedText: String, elapsedMs: Int) -> Unit,
+        onFallback: (fallbackModelName: String) -> Unit = {},
     ): EvalCompletion {
-        val trimmedPrompt = promptText.trim()
-        require(trimmedPrompt.isNotEmpty()) { "Prompt body cannot be empty." }
+        val combinedPayload = GeminiFailoverPolicy.buildPayload(promptText, testInput)
 
         if (!hasNetworkConnection()) {
             throw GeminiEvalException(
@@ -97,27 +161,17 @@ class GeminiEvalService(
             )
         }
 
-        val combinedPayload = buildString {
-            append(trimmedPrompt)
-            val trimmedInput = testInput.trim()
-            if (trimmedInput.isNotEmpty()) {
-                append("\n\n---\nTest Input:\n")
-                append(trimmedInput)
-            }
-        }
-
         val overallStartMs = SystemClock.elapsedRealtime()
 
         return try {
             val (text, modelName) = runWithFallback(
                 primaryBlock = { streamModel(primaryModel, PRIMARY_MODEL, combinedPayload, overallStartMs, onChunk) },
                 fallbackBlock = { streamModel(fallbackModel, FALLBACK_MODEL, combinedPayload, overallStartMs, onChunk) },
+                onFallback = { onFallback(FALLBACK_MODEL) },
             )
             val totalLatency = (SystemClock.elapsedRealtime() - overallStartMs).toInt().coerceAtLeast(1)
-            if (text.isBlank()) {
-                throw GeminiEvalException("Model returned an empty response. Try refining your prompt.")
-            }
-            EvalCompletion(text = text, latencyMs = totalLatency, modelUsed = modelName)
+            val validated = GeminiFailoverPolicy.validateOutput(text)
+            EvalCompletion(text = validated, latencyMs = totalLatency, modelUsed = modelName)
         } catch (e: GeminiEvalException) {
             throw e
         } catch (e: TimeoutCancellationException) {
@@ -127,7 +181,7 @@ class GeminiEvalService(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini evaluation failed", e)
-            throw mapToUserFriendlyException(e)
+            throw GeminiFailoverPolicy.mapToUserError(e)
         }
     }
 
@@ -153,6 +207,7 @@ class GeminiEvalService(
     private suspend fun <T> runWithFallback(
         primaryBlock: suspend () -> T,
         fallbackBlock: suspend () -> T,
+        onFallback: () -> Unit,
     ): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { primaryBlock() }
@@ -162,46 +217,12 @@ class GeminiEvalService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            if (!GeminiFailoverPolicy.isTransientFailure(e)) {
                 throw e
             }
             Log.w(TAG, "Primary model hit transient error; switching to $FALLBACK_MODEL", e)
         }
+        onFallback()
         return withTimeout(FALLBACK_TIMEOUT_MS) { fallbackBlock() }
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) {
-                return false
-            }
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) ||
-                TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
-    }
-
-    private fun mapToUserFriendlyException(e: Exception): GeminiEvalException {
-        val raw = e.message.orEmpty().lowercase()
-        return when {
-            e is UnknownHostException || e is IOException || "unable to resolve host" in raw || "network" in raw ->
-                GeminiEvalException("Network error while reaching Gemini. Check connectivity and try again.", isOffline = true)
-
-            e is QuotaExceededException || "429" in raw || "quota" in raw || "rate limit" in raw ->
-                GeminiEvalException("Rate limit reached (429). Wait a moment and try again.")
-
-            "app check" in raw || "403" in raw || "401" in raw || "permission denied" in raw ->
-                GeminiEvalException("Access denied (401/403). Verify Firebase App Check and sign-in status.")
-
-            "503" in raw || "500" in raw || "504" in raw || "unavailable" in raw || "overloaded" in raw ->
-                GeminiEvalException("Gemini service is temporarily busy (5xx). Please retry shortly.")
-
-            else ->
-                GeminiEvalException(e.localizedMessage?.take(180) ?: "Evaluation failed. Please try again.")
-        }
     }
 }
