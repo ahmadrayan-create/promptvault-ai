@@ -1,0 +1,58 @@
+{
+  "entities": {
+    "PromptItem": {
+      "title": "PromptItem",
+      "description": "A user-owned prompt template with version notes, quality rating, and latest evaluation snapshot metadata.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching request.auth.uid; immutable after creation."
+        },
+        "title": {
+          "type": "string",
+          "description": "Trimmed prompt title between 3 and 80 characters."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Coding", "System", "Marketing"],
+          "description": "Locked category enum value; defaults to Coding."
+        },
+        "promptText": {
+          "type": "string",
+          "description": "Trimmed non-empty instruction body sent to Gemini via Firebase AI Logic."
+        },
+        "versionNotes": {
+          "type": "string",
+          "description": "Optional revision tag or hypothesis note (max 500 chars); defaults to empty string."
+        },
+        "rating": {
+          "type": "number",
+          "description": "Quality rating from 1.0 to 5.0 in 0.5 increments; defaults to 3.0."
+        },
+        "lastOutput": {
+          "type": "string",
+          "description": "Optional most recently saved Gemini response text; omitted when null."
+        },
+        "lastLatencyMs": {
+          "type": "integer",
+          "description": "Optional wall-clock duration in milliseconds for the saved snapshot; omitted when null."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server-generated timestamp written via FieldValue.serverTimestamp() on Create, Edit, and Save Snapshot."
+        }
+      },
+      "required": ["userId", "title", "category", "promptText", "rating", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/prompts/{promptId}": {
+      "schema": {
+        "$ref": "#/entities/PromptItem"
+      },
+      "description": "Top-level collection storing strictly user-isolated prompt templates and evaluation snapshots."
+    }
+  }
+}

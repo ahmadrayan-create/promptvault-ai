@@ -1,0 +1,76 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPrompt(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string && data.title.size() >= 3 && data.title.size() <= 80 &&
+             data.category in ['Coding', 'System', 'Marketing'] &&
+             data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 20000 &&
+             (!('versionNotes' in data) || (data.versionNotes is string && data.versionNotes.size() <= 500)) &&
+             data.rating is number && data.rating >= 1.0 && data.rating <= 5.0 &&
+             ((data.rating * 2) % 1) == 0 &&
+             (!('lastOutput' in data) || data.lastOutput == null || (data.lastOutput is string && data.lastOutput.size() <= 100000)) &&
+             (!('lastLatencyMs' in data) || data.lastLatencyMs == null || (data.lastLatencyMs is int && data.lastLatencyMs >= 0 && data.lastLatencyMs <= 600000)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isEditPromptAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'title', 'category', 'promptText', 'versionNotes', 'rating', 'updatedAt'
+      ]);
+    }
+
+    function isSaveSnapshotAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'lastOutput', 'lastLatencyMs', 'updatedAt'
+      ]);
+    }
+
+    match /prompts/{promptId} {
+      allow get: if isSignedIn() && isValidId(promptId) && existing().userId == request.auth.uid;
+
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+                       isValidId(promptId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'title', 'category', 'promptText', 'rating', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'category', 'promptText', 'versionNotes',
+                         'rating', 'lastOutput', 'lastLatencyMs', 'updatedAt'
+                       ]) &&
+                       isValidPrompt(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(promptId) &&
+                       isValidPrompt(incoming()) &&
+                       existing().userId == request.auth.uid &&
+                       incoming().userId == existing().userId &&
+                       (isEditPromptAction() || isSaveSnapshotAction());
+
+      allow delete: if isSignedIn() && isValidId(promptId) && existing().userId == request.auth.uid;
+    }
+  }
+}

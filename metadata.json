@@ -1,0 +1,6 @@
+{
+  "name": "PromptVault AI",
+  "description": "Prompt engineering and live evaluation workbench with versioned templates, ratings, latency telemetry, and snapshot persistence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

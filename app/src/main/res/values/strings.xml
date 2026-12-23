@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">PromptVault AI</string>
+    <string name="tagline">Version, test, and benchmark your AI prompts with clarity.</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="sign_out">Sign out</string>
+    <string name="sign_out_title">Sign out?</string>
+    <string name="sign_out_message">Your prompts stay safely synced in your account. You can sign back in anytime.</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="delete_prompt_title">Delete prompt?</string>
+    <string name="delete_prompt_message">This permanently removes \"%1$s\" and its saved evaluation snapshot from your vault.</string>
+    <string name="library_title">Prompt Library</string>
+    <string name="library_subtitle">Crafted templates &amp; live latency logs</string>
+    <string name="search_placeholder">Search titles or version notes…</string>
+    <string name="create_new">Create new</string>
+    <string name="empty_vault_title">Your vault is ready</string>
+    <string name="empty_vault_message">Save your first prompt template to track versions, ratings, and live Gemini latency.</string>
+    <string name="empty_filter_title">No matching prompts</string>
+    <string name="empty_filter_message">Try adjusting your search or selected category chip.</string>
+    <string name="reset_filter">Reset Filter</string>
+    <string name="form_create_title">New Prompt</string>
+    <string name="form_edit_title">Edit Prompt</string>
+    <string name="save_prompt">Save Prompt</string>
+    <string name="test_bench_title">Test Bench</string>
+    <string name="run_prompt">Run Prompt</string>
+    <string name="save_snapshot">Save Snapshot</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_edit_prompt">Edit prompt</string>
+    <string name="cd_test_prompt">Open test bench</string>
+    <string name="cd_delete_prompt">Delete prompt</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_sign_out">Sign out</string>
+    <string name="cd_copy_output">Copy output</string>
+    <string name="cd_app_mark">PromptVault AI emblem</string>
+</resources>

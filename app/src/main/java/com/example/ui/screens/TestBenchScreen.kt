@@ -1,0 +1,578 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.BookmarkAdd
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import com.example.R
+import com.example.data.model.EvalRunState
+import com.example.data.model.PromptItem
+import com.example.data.network.GeminiEvalException
+import com.example.data.network.GeminiEvalService
+import com.example.data.repository.PromptRepository
+import com.example.data.repository.friendlyFirestoreMessage
+import com.example.ui.components.AtmosphericBackground
+import com.example.ui.components.CategoryBadge
+import com.example.ui.components.FrostedBentoCard
+import com.example.ui.components.LatencyBadge
+import com.example.ui.components.RatingBadge
+import com.example.ui.components.VersionTag
+import com.example.ui.theme.CardHairline
+import com.example.ui.theme.IndigoPrimary
+import com.example.ui.theme.InkPrimary
+import com.example.ui.theme.InkSecondary
+import com.example.ui.theme.InkTertiary
+import com.example.ui.theme.MonoBadgeStyle
+import com.example.ui.theme.MonoCodeStyle
+import com.example.ui.theme.SolidCardWhite
+import com.example.ui.theme.SubtleSurfaceTint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class TestBenchUiState(
+    val prompt: PromptItem,
+    val testInput: String = "",
+    val runState: EvalRunState = EvalRunState.Idle,
+    val displayedOutput: String? = prompt.lastOutput,
+    val displayedLatencyMs: Int? = prompt.lastLatencyMs,
+    val hasUnsavedSnapshot: Boolean = false,
+    val lastModelUsed: String? = null,
+    val isSavingSnapshot: Boolean = false,
+)
+
+class TestBenchViewModel(
+    initialPrompt: PromptItem,
+    private val repository: PromptRepository,
+    private val evalService: GeminiEvalService,
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(TestBenchUiState(prompt = initialPrompt))
+    val uiState: StateFlow<TestBenchUiState> = _uiState.asStateFlow()
+
+    fun onTestInputChange(value: String) {
+        _uiState.update { it.copy(testInput = value) }
+    }
+
+    fun runPrompt(onError: (String) -> Unit) {
+        val current = _uiState.value
+        if (current.runState is EvalRunState.Loading || current.runState is EvalRunState.Streaming) {
+            return
+        }
+
+        _uiState.update { it.copy(runState = EvalRunState.Loading) }
+        viewModelScope.launch {
+            try {
+                val completion = evalService.runEvaluation(
+                    promptText = current.prompt.promptText,
+                    testInput = current.testInput,
+                    onChunk = { accumulated, elapsedMs ->
+                        _uiState.update {
+                            it.copy(
+                                runState = EvalRunState.Streaming(accumulated, elapsedMs),
+                                displayedOutput = accumulated,
+                                displayedLatencyMs = elapsedMs,
+                            )
+                        }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        runState = EvalRunState.Success(
+                            text = completion.text,
+                            latencyMs = completion.latencyMs,
+                            modelUsed = completion.modelUsed,
+                        ),
+                        displayedOutput = completion.text,
+                        displayedLatencyMs = completion.latencyMs,
+                        lastModelUsed = completion.modelUsed,
+                        hasUnsavedSnapshot = true,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiEvalException) {
+                // Preserve previous output intact if a run fails!
+                _uiState.update {
+                    it.copy(runState = EvalRunState.Error(e.message, isOffline = e.isOffline))
+                }
+                onError(e.message)
+            } catch (e: Exception) {
+                val msg = e.localizedMessage?.take(160) ?: "Evaluation failed. Please try again."
+                _uiState.update { it.copy(runState = EvalRunState.Error(msg)) }
+                onError(msg)
+            }
+        }
+    }
+
+    /**
+     * Separate atomic snapshot update: writes ONLY `lastOutput`, `lastLatencyMs`, and `updatedAt`.
+     */
+    fun saveSnapshot(
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val current = _uiState.value
+        val output = current.displayedOutput
+        val latency = current.displayedLatencyMs
+        if (current.isSavingSnapshot || output.isNullOrBlank() || latency == null) return
+
+        _uiState.update { it.copy(isSavingSnapshot = true) }
+        viewModelScope.launch {
+            val result = repository.saveSnapshot(
+                promptId = current.prompt.id,
+                output = output,
+                latencyMs = latency,
+            )
+            _uiState.update { state ->
+                if (result.isSuccess) {
+                    state.copy(
+                        isSavingSnapshot = false,
+                        hasUnsavedSnapshot = false,
+                        prompt = state.prompt.copy(
+                            lastOutput = output,
+                            lastLatencyMs = latency,
+                        ),
+                    )
+                } else {
+                    state.copy(isSavingSnapshot = false)
+                }
+            }
+            result.onSuccess {
+                onSuccess("Snapshot saved ($latency ms).")
+            }.onFailure { err ->
+                onError(friendlyFirestoreMessage(err, "Failed to save snapshot."))
+            }
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+fun TestBenchScreen(
+    viewModel: TestBenchViewModel,
+    snackbarHostState: SnackbarHostState,
+    onNavigateBack: () -> Unit,
+    onShowMessage: (String) -> Unit,
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboardManager.current
+    val isRunning = state.runState is EvalRunState.Loading || state.runState is EvalRunState.Streaming
+    val canSaveSnapshot = state.hasUnsavedSnapshot &&
+        !state.displayedOutput.isNullOrBlank() &&
+        state.displayedLatencyMs != null &&
+        !isRunning &&
+        !state.isSavingSnapshot
+
+    BackHandler {
+        onNavigateBack()
+    }
+
+    AtmosphericBackground {
+        Scaffold(
+            containerColor = Color.Transparent,
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.navigationBarsPadding().imePadding(),
+                )
+            },
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 720.dp)
+                    .padding(top = innerPadding.calculateTopPadding())
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding(),
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.White.copy(alpha = 0.78f),
+                        border = BorderStroke(1.dp, CardHairline),
+                    ) {
+                        IconButton(
+                            onClick = onNavigateBack,
+                            modifier = Modifier.testTag("test_bench_back_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = stringResource(R.string.cd_back),
+                                tint = InkPrimary,
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.test_bench_title),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = InkPrimary,
+                        )
+                        Text(
+                            text = state.prompt.title,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    LatencyBadge(latencyMs = state.displayedLatencyMs)
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // Read-only prompt preview card
+                    FrostedBentoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 24.dp,
+                        contentPadding = 18.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CategoryBadge(category = state.prompt.resolvedCategory())
+                            RatingBadge(rating = state.prompt.safeRating())
+                            Spacer(modifier = Modifier.weight(1f))
+                            VersionTag(versionNotes = state.prompt.versionNotes)
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Prompt template (read-only)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = InkSecondary,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SubtleSurfaceTint, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = state.prompt.promptText,
+                                    style = MonoCodeStyle,
+                                    color = InkPrimary,
+                                )
+                            }
+                        }
+                    }
+
+                    // Test Input + Run Trigger
+                    FrostedBentoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 24.dp,
+                        contentPadding = 18.dp,
+                    ) {
+                        Text(
+                            text = "Test Input (optional)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = InkPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = state.testInput,
+                            onValueChange = viewModel::onTestInputChange,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("test_input_field"),
+                            placeholder = {
+                                Text(
+                                    text = "Paste sample code, context, or user text…",
+                                    color = InkTertiary,
+                                )
+                            },
+                            minLines = 3,
+                            maxLines = 6,
+                            enabled = !isRunning,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = SolidCardWhite,
+                                unfocusedContainerColor = SolidCardWhite.copy(alpha = 0.85f),
+                                focusedBorderColor = IndigoPrimary,
+                                unfocusedBorderColor = CardHairline,
+                            ),
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = { viewModel.runPrompt(onError = onShowMessage) },
+                                enabled = !isRunning,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = InkPrimary,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(50.dp)
+                                    .testTag("run_prompt_button"),
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Running…")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(stringResource(R.string.run_prompt))
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.saveSnapshot(
+                                        onSuccess = onShowMessage,
+                                        onError = onShowMessage,
+                                    )
+                                },
+                                enabled = canSaveSnapshot,
+                                shape = CircleShape,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (canSaveSnapshot) IndigoPrimary else CardHairline,
+                                ),
+                                modifier = Modifier
+                                    .height(50.dp)
+                                    .testTag("save_snapshot_button"),
+                            ) {
+                                if (state.isSavingSnapshot) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = IndigoPrimary,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.BookmarkAdd,
+                                        contentDescription = null,
+                                        tint = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.save_snapshot),
+                                        color = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Error Banner
+                    val errState = state.runState as? EvalRunState.Error
+                    AnimatedVisibility(visible = errState != null) {
+                        errState?.let { err ->
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.25f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (err.isOffline) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.WifiOff,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = err.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Output Viewer Card
+                    FrostedBentoCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 24.dp,
+                        contentPadding = 18.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = when {
+                                        state.runState is EvalRunState.Streaming -> "Streaming output…"
+                                        state.hasUnsavedSnapshot -> "Live output (unsaved)"
+                                        !state.displayedOutput.isNullOrBlank() -> "Saved snapshot"
+                                        else -> "Output"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = InkPrimary,
+                                )
+                                state.lastModelUsed?.let { model ->
+                                    Text(
+                                        text = model,
+                                        style = MonoBadgeStyle,
+                                        color = InkSecondary,
+                                    )
+                                }
+                            }
+                            if (!state.displayedOutput.isNullOrBlank()) {
+                                IconButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(state.displayedOutput.orEmpty()))
+                                        onShowMessage("Output copied to clipboard.")
+                                    },
+                                    modifier = Modifier.testTag("copy_output_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.ContentCopy,
+                                        contentDescription = stringResource(R.string.cd_copy_output),
+                                        tint = InkSecondary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(SubtleSurfaceTint, RoundedCornerShape(16.dp))
+                                .padding(14.dp),
+                        ) {
+                            val outputText = state.displayedOutput
+                            if (state.runState is EvalRunState.Loading && outputText.isNullOrBlank()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = IndigoPrimary,
+                                    )
+                                    Text(
+                                        text = "Waiting for Gemini response…",
+                                        style = MonoCodeStyle,
+                                        color = InkSecondary,
+                                    )
+                                }
+                            } else if (!outputText.isNullOrBlank()) {
+                                SelectionContainer {
+                                    Text(
+                                        text = outputText,
+                                        style = MonoCodeStyle,
+                                        color = InkPrimary,
+                                        modifier = Modifier.testTag("test_bench_output_text"),
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "Run the prompt to capture a live response and latency reading.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = InkSecondary,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(20.dp))
+                }
+            }
+        }
+    }
+}
