@@ -24,33 +24,75 @@
 
 ---
 
-## 2. Original PDF Requirement Status Matrix
+## 2. Complete Section-by-Section PDF Self-Audit (§1–§11)
 
-| PDF Ref | Requirement | Status | Evidence / Notes |
+Every requirement from `PromptVault_AI___Master_Project_Specification___Syllabus_Blueprint_3d3effbb.pdf` is accounted for below. No requirement is silently dropped; anything requiring console/device execution or deferred pending instructor sign-off is flagged explicitly.
+
+| PDF § | Requirement | Status | File / Rule Pointer or Flag |
 | :--- | :--- | :--- | :--- |
-| §1, §3 | Flutter & Dart layered mobile app | **Substituted** | Kotlin + Jetpack Compose (`app/src/main/java/com/example/`) |
-| §3 | Email/Password registration, sign-in, session persistence | **Substituted** | Google Sign-In via Credential Manager (`AuthController.kt`, `AuthGateScreen.kt`) |
-| §3 | Optional password-reset trigger | **Waived** | Explicitly struck; not applicable to passwordless Google Sign-In |
-| §3 | Single top-level `prompts` Firestore collection | **Implemented** | `PromptRepository.kt`, `firebase-blueprint.json`, `firestore.rules` (named DB via `R.string.firestore_database_id`) |
-| §3 | Direct LLM REST HTTPS POST with client API key | **Substituted** | Firebase AI Logic (`GeminiEvalService.kt`), zero API keys |
-| §3 | Monotonic round-trip latency capture (`ms`) | **Implemented** | `SystemClock.elapsedRealtime()` in `GeminiEvalService.kt` |
-| §4.1 | Screen 1: Auth Gate & Account (auto-route, sign-out in chrome) | **Substituted** | `AuthGateScreen.kt` (Google Sign-In + optional Guest Mode entry) |
-| §4.2 | Screen 2: Prompt Library (stream, search, pills, CRUD, delete `AlertDialog`) | **Implemented** | `PromptLibraryScreen.kt`, `PromptVaultComponents.kt` |
-| §4.3 | Screen 3: Create / Edit Prompt Form (validated title/body, 1.0–5.0 slider step 0.5, save lock) | **Implemented** | `PromptFormScreen.kt`, `PromptModels.kt` |
-| §4.4 | Screen 4: Evaluation & Test Bench (preview, input, spinner lock, latency badge, selectable output, Snapshot-only save) | **Implemented** | `TestBenchScreen.kt`, `PromptRepository.kt#saveSnapshot` |
-| §5 | Data contract (`userId`, trimmed `title` 3–80, `category` enum, `promptText`, `versionNotes`, `rating` 1.0–5.0 step 0.5, nullable snapshot, server `updatedAt`) | **Implemented** | `PromptModels.kt`, `firestore.rules`, `firebase-blueprint.json` |
-| §7 | Defensive rules (offline, 401/403/429/5xx, double-tap lock, Reset Filter, rotation state, safe deserialization) | **Implemented** | `GeminiEvalService.kt`, `PromptModels.kt`, `PromptLibraryScreen.kt`, `PromptFormScreen.kt`, `TestBenchScreen.kt` |
-| §8 | Firestore owner isolation + immutable `userId` + strict edit vs snapshot write-path rules | **Implemented** | `firestore.rules`, verified by `firestore.test.js` on emulator port `8085` |
-| §9–10.3 | CS-281 syllabus mapping & Dart/Flutter viva talking points | **Substituted** | Replaced with Kotlin/Compose defense points in §3 below |
+| §1 | Cross-platform Flutter & Dart app with zero-ambiguity scope lock | **Substituted** | Native Kotlin + Jetpack Compose (`app/src/main/java/com/example/`) — see §1 table above |
+| §2.1–2.2 | Individual mobile prompt template manager with per-user isolation | **Implemented** | `PromptLibraryScreen.kt`, `PromptRepository.kt`, `firestore.rules` |
+| §2.3 | Strict individual work; compact, explainable 4-screen architecture | **Implemented** | 4 screens only: `AuthGateScreen`, `PromptLibraryScreen`, `PromptFormScreen`, `TestBenchScreen` |
+| §3 | Presentation layer (Flutter Material UI → Jetpack Compose M3) | **Substituted** | `ui/theme/{Color,Shapes,Theme,Type}.kt`, `ui/screens/*.kt`, `ui/components/*.kt` |
+| §3 | Auth layer: Email/Password + session persistence across restarts | **Substituted** | Google Sign-In via Credential Manager (`AuthController.kt`, `AuthGateScreen.kt`) |
+| §3 | Auth layer: Optional password-reset trigger | **Waived** | Explicitly struck; passwordless Google OAuth has no password reset |
+| §3 | Persistence layer: Single top-level `prompts` Firestore collection | **Implemented** | `PromptRepository.kt` (named DB `R.string.firestore_database_id`), `firebase-blueprint.json` |
+| §3 | Inference layer: Direct HTTPS JSON POST + client API key + Dart `Stopwatch` | **Substituted** | `GeminiEvalService.kt` (Firebase AI Logic + App Check + `SystemClock.elapsedRealtime()`) |
+| §4.1 | Screen 1: Sign In/Register toggle, email+password w/ visibility toggle | **Substituted** | Google Sign-In + optional isolated Guest Mode (`AuthGateScreen.kt`, `GuestUpgradeDialog.kt`) |
+| §4.1 | Screen 1: Auto-routing on session state, sign-out in chrome, clear inline/snackbar errors | **Implemented** | `MainActivity.kt`, `AuthGateScreen.kt` (`Scaffold` + `SnackbarHost`), `PromptLibraryScreen.kt` |
+| §4.2 | Screen 2: Real-time Firestore stream, search bar (title/notes), category pills (`All`, `Coding`, `System`, `Marketing`) | **Implemented** | `PromptLibraryScreen.kt`, `PromptModels.kt` (adds `Uncategorized` fallback pill) |
+| §4.2 | Screen 2: Cards (title, category, rating, version note, latency badge) + Edit/Test/Delete + FAB | **Implemented** | `PromptLibraryScreen.kt`, `PromptVaultComponents.kt` (`LatencyBadge`, `FloatingCreateDock`) |
+| §4.2 | Screen 2: Mandatory Delete `AlertDialog` confirmation + undo-free confirmation snackbar | **Implemented** | `PromptLibraryScreen.kt` (`confirm_delete_prompt_button` → `"Deleted \"${prompt.title}\"."`) |
+| §4.3 | Screen 3: Validated Title, Category dropdown, multiline Prompt Body, Version Notes | **Implemented** | `PromptFormScreen.kt`, `PromptModels.kt` |
+| §4.3 | Screen 3: Rating slider (`1.0–5.0` in `0.5` steps w/ live numeric readout), Save lock | **Implemented** | `PromptFormScreen.kt` (`prompt_rating_slider` + TalkBack `stateDescription`) |
+| §4.4 | Screen 4: Read-only preview + version note, optional Test Input, Run spinner lock | **Implemented** | `TestBenchScreen.kt`, `GeminiEvalService.kt#RequestCoalescer` |
+| §4.4 | Screen 4: Live latency (`ms`), selectable output viewer (`SelectionContainer`), snapshot-only save | **Implemented** | `TestBenchScreen.kt`, `PromptRepository.kt#saveSnapshot` (`.update()` + `FieldValue.serverTimestamp()`) |
+| §5 | Schema: `userId`, trimmed `title` (`3–80`), `category` enum, `promptText`, `versionNotes`, `rating` (`1.0–5.0`/`0.5`), nullable `lastOutput`/`lastLatencyMs`, server `updatedAt` | **Implemented** | `PromptModels.kt`, `PromptRepository.kt#PromptPayloadBuilder`, `firestore.rules`, `firestore.test.js` |
+| §6.1 | Journey 1: First-time onboarding (Email/Password Register → empty Library) | **Substituted** | Google Sign-In first-run → empty Library with `"Create your first prompt"` CTA |
+| §6.2–6.5 | Journeys 2–5: Create/categorize, eval/snapshot, edit/delete, sign-out cross-user isolation | **Implemented** | Verified in `DEMO_SCRIPT.md`, `PromptVaultHardeningTest.kt`, and `firestore.test.js` |
+| §7 | Offline / intermittent network handling without crash | **Implemented (Unit) / Unverified on device** | `ConnectivityMonitor.kt`, `OfflineStatusBanner`; airplane-mode switch in `MANUAL_VERIFICATION.md` #3 |
+| §7 | 429 / 401 / 403 / 5xx diagnostic handling without exposing secrets | **Implemented (Unit) / Unverified on device** | `GeminiFailoverPolicy.mapToUserError`; device 401–5xx check in `MANUAL_VERIFICATION.md` #3 |
+| §7 | Double-tap lock on Save and Run Prompt | **Implemented** | `isSaving` lock (`PromptFormScreen.kt`), `isRunning` + `RequestCoalescer` (`TestBenchScreen.kt`) |
+| §7 | Empty search/filter state with one-tap Reset Filter | **Implemented** | `PromptLibraryScreen.kt` (hides Create dock on filtered zero-matches) |
+| §7 | Screen rotation / backgrounding mid-request + lifecycle disposal | **Implemented** | `ViewModel` + `StateFlow`, `SessionScopeHolder`, `ON_STOP` pause on idle halo |
+| §7 | Malformed / missing optional Firestore fields safe defaults | **Implemented** | `PromptModels.kt#toPromptItemSafe`, `Uncategorized` bucket, `PromptVaultUnitTest.kt` |
+| §8 | Zero committed API keys; owner-only Firestore rules (`userId == request.auth.uid`) | **Implemented** | `.env.example`, `firestore.rules` (strict create/update/delete + `affectedKeys()`) |
+| §8 | Stream-backed list rendering & minimal main-thread JSON work | **Implemented** | `PromptRepository.observePrompts` (`snapshots()` flow), streaming `generateContentStream` |
+| §8 | Accessibility & readability (contrast, 48dp targets, selectable output, TalkBack) | **Implemented / Unverified on device** | `PromptVaultComponents.kt`, `PromptFormScreen.kt`; TalkBack walkthrough in `MANUAL_VERIFICATION.md` #5 |
+| §8 | Offline resilience (Firestore local cache + explicit offline banner for AI) | **Implemented** | Firestore SDK default persistence + `OfflineStatusBanner` + `GuestPromptDatabase` |
+| **§9** | **Theory CLO-1 & CLO-2 (GA-2, GA-4):** Performance, scalability, enterprise mobile solutions | **Implemented** | Per-user `whereEqualTo` query, `SystemClock.elapsedRealtime()` telemetry, clean MVVM/repository layers |
+| **§9** | **Theory CLO-3 (GA-3):** Mobile framework & *Dart vs. Java awareness* | **Substituted** | Kotlin + Jetpack Compose vs. XML/Java Android patterns (**FLAG: Dart-specific talking point waived with stack override**) |
+| **§9** | **Lab CLO-1 & CLO-2 (GA-4, GA-5):** *Dart interfaces* & mobile app design | **Substituted** | Kotlin `PromptDataSource` interface implemented by `PromptRepository` & `GuestPromptRepository` |
+| **§9** | **Weeks 2–3 (Dart & OOP):** Classes, constructors, encapsulation, async | **Substituted** | Kotlin data classes (`PromptItem`), sealed UI states (`EvalRunState`), coroutines/`Flow` |
+| **§9** | **Weeks 4–7 (Widgets, Routing & Layout):** Scaffold, AppBar, Cards, Lists, Filters, Dialogs, SnackBars | **Implemented** | Compose `Scaffold`, TopBar, frosted Bento cards, `LazyColumn`, state routing + `BackHandler`, `AlertDialog`, `SnackbarHost` |
+| **§9** | **Week 9 (Inputs & Validation):** TextFields, Dropdowns, Sliders, validation | **Implemented** | `PromptFormScreen.kt` (trimmed title/body validation, category selector, `1.0–5.0` slider) |
+| **§9** | **Weeks 8, 10–11 (Firebase & Auth):** Auth, Firestore CRUD, SQLite rationale | **Implemented** | Google Sign-In + Firestore CRUD/snapshot + Room `GuestPromptDatabase` comparison |
+| **§9** | **Week 13 (REST API & JSON):** HTTP POST/GET, JSON serialization, error handling | **Substituted** | Firebase AI Logic SDK streaming (`GeminiEvalService.kt`), status-code/timeout mapping (**FLAG: raw HTTP/JSON POST replaced by Firebase AI Logic SDK per §1**) |
+| §10.1 | Definition of Done: Clean build, tests, live APK verification | **Partially Met — FLAG** | JVM `26/26` + emulator `4/4` + `assembleDebug` pass; **6 physical-device checks + live Spark/Blaze plan badge remain uncovered pending `MANUAL_VERIFICATION.md`** |
+| §10.2 | Two-Minute Live Demo Flow | **Implemented** | Documented step-by-step in `DEMO_SCRIPT.md` |
+| §10.3 | Core Viva Defense Points (updated for Kotlin/Compose) | **Substituted** | See §4 below |
+| §11 | Reference: Ullah, Mubarak, & Fayyaz (2025), CS-281 Course Guide (Air University) | **Retained** | Authoritative course syllabus reference |
+
+### Uncovered / Pending Items Flagged Explicitly
+1. **Live Firebase Console plan badge (`Spark` vs. `Blaze`) for `gen-lang-client-0124453313`:** Cannot be queried from this unauthenticated build container (see §3 below).
+2. **Six physical-device checks (`MANUAL_VERIFICATION.md` #1–#6):** Signed release APK Play Integrity, live `gemini-3.5-flash-lite` backend failover, airplane-mode/401–5xx matrix, `+10 min` clock skew, TalkBack walkthrough, and `ANIMATOR_DURATION_SCALE=0` toggle.
+3. **Raw Dart vs. Java & raw HTTPS JSON POST wording (§9):** Superseded by Kotlin/Compose and Firebase AI Logic SDK; be ready to briefly mention that substitution in the viva.
 
 ---
 
 ## 3. Billing Status & Failover Verification (`gemini-3.5-flash-lite`)
 
-- **Model pair:** Primary `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25_000 ms` primary timeout) -> Fallback `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `30_000 ms` hard ceiling per request, bounded `600 ms` transient backoff).
-- **Documented billing tier:** Per the Firebase AI Logic model catalog referenced in project configuration, both `gemini-4-hydrogen` and `gemini-3.5-flash-lite` do **not** require a Blaze billing plan (unlike Gemini image-generation models, which require Blaze).
+- **Model pair:** Primary `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25_000 ms` primary timeout) → Fallback `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `30_000 ms` hard ceiling per request, bounded `600 ms` transient backoff).
+- **Concrete CLI inspection attempt (this container):**
+  - `firebase projects:list` → `FB_EXIT=2` (*Error: Failed to list Firebase projects*; no interactive auth token in container).
+  - `firebase apps:sdkconfig ANDROID --project gen-lang-client-0124453313` → `SDKCONFIG_EXIT=2` (*Error: Failed to list Firebase ANDROID apps*).
+  - `gcloud` → not installed (`NO_GCLOUD`).
+  - Therefore, the live **Spark vs. Blaze** badge of `gen-lang-client-0124453313` **could not be directly read** from this container and is **not** assumed. Confirm it directly in the Usage page pre-check at the top of `MANUAL_VERIFICATION.md`.
+- **Concrete model-eligibility resolution (why `gemini-3.5-flash-lite` is retained):**
+  - `GeminiEvalService.kt:232` calls `Firebase.ai.generativeModel(...)`, which uses the default **Gemini Developer API** backend (no Vertex AI / Blaze requirement).
+  - Per the official Firebase AI Logic model catalog (`firebase-ai-logic-android/SKILL.md` §3, lines 196–212), **`gemini-4-hydrogen`**, **`gemini-3.5-flash-lite`**, and **`gemini-3.8-flash`** are **all billing-not-required** (permitted on both Spark free tier and Blaze; only image-generating Gemini models such as `gemini-nano-banana-2.1` require Blaze).
+  - **Outcome:** Retaining `gemini-3.5-flash-lite` is valid regardless of whether `gen-lang-client-0124453313` is on Spark or Blaze — no failover model substitution is required. Verify one real end-to-end failover call on device using `MANUAL_VERIFICATION.md` §2 before the viva.
 - **Debug simulation hook:** `GeminiEvalService.debugSimulatedPrimaryFault` (`SimulatedPrimaryFault.NONE | HTTP_429 | HTTP_503`) forces a transient primary failure strictly when `BuildConfig.DEBUG == true`; release builds always ignore it (`GeminiFailoverPolicy.resolveSimulatedFault`).
-- **Verification boundary (honest status):** Automated JVM tests verify that simulated `429`/`503` faults classify as transient in debug builds and are suppressed in release builds. Because the build environment has **no Android emulator or ADB**, a live end-to-end Firebase backend call confirming the active project's runtime quota/billing behavior on `gemini-3.5-flash-lite` could **not** be executed here. Before the viva demo, run one live debug test with `debugSimulatedPrimaryFault = SimulatedPrimaryFault.HTTP_503` on a connected device/emulator to confirm `gemini-3.5-flash-lite` responds without a billing gate; if blocked, switch `FALLBACK_MODEL` to `gemini-3.8-flash` (`ThinkingLevel.LOW`).
 
 ---
 
@@ -76,4 +118,5 @@ The following additive enhancements extend beyond the locked 4-screen PDF specif
 | **#18** | Last-5 rolling latency sparkline chart | **Deferred (Not Implemented)** | Would require persisting a latency ring buffer array in Firestore and adding chart visualization beyond §4.2 / §5. |
 
 If approved for a post-viva iteration, both must ship with updated `firestore.rules` schema validation and `firestore.test.js` emulator assertions before enabling in UI.
+
 
