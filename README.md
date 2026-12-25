@@ -8,14 +8,16 @@ A native Android (**Kotlin + Jetpack Compose, Material 3**) prompt engineering a
 
 ## Key Features
 
-- **Auth Gate (`AuthGateScreen`)**: Google Sign-In via Jetpack Credential Manager (`GetSignInWithGoogleOption` + silent `GetGoogleIdOption`), plus an isolated local-only **Guest Mode** (`Room`) that gates live AI runs behind sign-in.
-- **Prompt Library (`PromptLibraryScreen`)**: Real-time Firestore snapshot stream (`whereEqualTo("userId", uid)`), search by title/version notes, category filter chips (`All`, `Coding`, `System`, `Marketing`), empty-state `Reset Filter`, edit/test/delete actions with mandatory `AlertDialog` confirmation, and floating `+ Create new` dock.
-- **Create / Edit Form (`PromptFormScreen`)**: Validated trimmed title (`3–80` chars), category selector, multiline prompt body, optional version notes (`<= 500` chars), `1.0–5.0` rating slider (`0.5` steps), and double-tap save lock.
-- **Evaluation & Test Bench (`TestBenchScreen`)**: Collapsible read-only template preview, optional test input, live streaming Gemini evaluation with monotonic `SystemClock.elapsedRealtime()` latency badge (`<1000ms` `#059669`, `1000–2500ms` `#D97706`, `>2500ms` `#DC2626`), selectable plain-text output, copy action, and atomic **Save Snapshot** (updates only `lastOutput`, `lastLatencyMs`, and `updatedAt`).
+- **Auth Gate (`AuthGateScreen`)**: Google Sign-In via Jetpack Credential Manager (`GetSignInWithGoogleOption` + silent `GetGoogleIdOption`), inline error card plus `SnackbarHost`, and an isolated local-only **Guest Mode** (`Room`) that gates live AI runs behind sign-in.
+- **Prompt Library (`PromptLibraryScreen`)**: Real-time Firestore snapshot stream (`whereEqualTo("userId", uid)`), circular Google `UserAvatar` (Coil with initial fallback), persistent `OfflineStatusBanner`, search by title/version notes, category filter chips (`All`, `Coding`, `System`, `Marketing`, plus `Uncategorized` fallback for out-of-enum docs), edit/test/delete actions with mandatory `AlertDialog` confirmation, and distinct empty states (`"Create your first prompt"` with zero prompts; **only** `"Reset Filter"` on filtered zero matches).
+- **Create / Edit Form (`PromptFormScreen`)**: Validated trimmed title (`3–80` chars), category selector, multiline prompt body, optional version notes (`<= 500` chars), `1.0–5.0` rating slider (`0.5` steps) with TalkBack `stateDescription`, stale-doc existence guard, and double-tap save lock.
+- **Evaluation & Test Bench (`TestBenchScreen`)**: Collapsible read-only template preview, optional test input, `RequestCoalescer`-guarded streaming Gemini evaluation (`25s` primary / `30s` hard ceiling), monotonic `SystemClock.elapsedRealtime()` latency badge with live color sweep (`Fast` `<1000ms` `#059669`, `Moderate` `1000–2500ms` `#D97706`, `Slow` `>2500ms` `#DC2626`), 3-way error matrix (offline banner, `401`/`403` re-auth with zero retry/failover, `429`/`5xx`/timeout `Retry`), selectable output viewer, and transactional **Save Snapshot** (`.update()` + `FieldValue.serverTimestamp()` + delete-race guard).
+
+> Deferred enhancements (`#17` prompt wording diff and `#18` rolling latency sparkline) are intentionally excluded pending CS-281 instructor sign-off — see [`SPEC_ADDENDUM.md`](SPEC_ADDENDUM.md#5-deferred-enhancements-requires-cs-281-instructor-approval).
 
 ---
 
-## Verified Package Structure (`app/src/main/java`)
+## Verified Package Structure (`app/src/main/java` — 22 Kotlin files)
 
 ```text
 app/src/main/java/com/example/
@@ -27,13 +29,15 @@ app/src/main/java/com/example/
 │   │   └── PromptModels.kt
 │   ├── network/
 │   │   ├── AppCheckInitializer.kt
+│   │   ├── ConnectivityMonitor.kt
 │   │   └── GeminiEvalService.kt
 │   └── repository/
 │       ├── AuthController.kt
 │       ├── FirestoreErrorHandler.kt
 │       ├── GuestPromptRepository.kt
 │       ├── PromptDataSource.kt
-│       └── PromptRepository.kt
+│       ├── PromptRepository.kt
+│       └── SessionScopeHolder.kt
 └── ui/
     ├── components/
     │   ├── GuestUpgradeDialog.kt
@@ -52,15 +56,26 @@ app/src/main/java/com/example/
 
 ---
 
+## Accessibility & Guarded Motion
+
+- **TalkBack semantics:** Rating slider announces `"${rating} out of 5"` via `stateDescription`; filter chips announce selected state; icon actions and avatars carry explicit content descriptions.
+- **Color-independent latency badges:** Every semantic pill pairs hex color (`#059669`, `#D97706`, `#DC2626`) with an icon (`Bolt` / `Schedule` / `WarningAmber`), explicit tier label (`Fast` / `Moderate` / `Slow`), and `{ms} ms`.
+- **Reduced-motion guardrails:** Both micro-interactions — `TestBenchScreen` live latency color sweep (`animateColorAsState`) and `PromptLibraryScreen` zero-prompts ambient Create FAB halo (paused on `Lifecycle.Event.ON_STOP`) — detect `Settings.Global.ANIMATOR_DURATION_SCALE == 0f` and snap/stay static without blocking taps, Run, Save, Delete-confirm, or Save Snapshot.
+
+---
+
 ## Firebase & App Check Setup
 
 1. **Configuration files** (no API keys committed in source code):
    - `app/google-services.json` supplies Firebase project metadata and `R.string.default_web_client_id`.
    - `app/src/main/res/values/firebase_applet_config.xml` supplies `R.string.firestore_database_id` (named Cloud Firestore database; `(default)` is never used).
 2. **App Check split (`AppCheckInitializer.kt`)** invoked in `MainActivity.onCreate()` before `setContent`:
-   - **Debug (`BuildConfig.DEBUG == true`)**: reads optional `FIREBASE_APPCHECK_DEBUG_TOKEN` launch intent extra, stores it synchronously via `.commit()`, and installs `DebugAppCheckProviderFactory`.
-   - **Release (`BuildConfig.DEBUG == false`)**: installs `PlayIntegrityAppCheckProviderFactory`. Enable Play Integrity API and register your release signing SHA-256 fingerprint in Google Cloud / Firebase Console before publishing a release build.
-3. **Security rules (`firestore.rules`)**:
+   - **Debug (`BuildConfig.DEBUG == true`)**: reads optional `FIREBASE_APPCHECK_DEBUG_TOKEN` launch intent extra, persists it synchronously via `.commit()`, and installs `DebugAppCheckProviderFactory`.
+   - **Release (`BuildConfig.DEBUG == false`)**: installs `PlayIntegrityAppCheckProviderFactory`.
+3. **Debug vs. Release APK verification (device required):**
+   - **Debug APK:** Install `./gradlew assembleDebug`, launch with your registered App Check debug token (or capture the generated token from Logcat and register it in Firebase Console -> App Check -> Debug tokens), then run one evaluation on `TestBenchScreen`.
+   - **Release APK:** Enable **Play Integrity API** in Google Cloud Console, register your release signing SHA-256 fingerprint in Firebase Console, build a signed release APK/AAB, install on a Play-certified physical device, and verify a live Gemini call succeeds without `403` App Check errors.
+4. **Security rules (`firestore.rules`)**:
    - Require `request.auth != null`, `userId == request.auth.uid`, and immutable `userId` on update.
    - Validate trimmed `title` (`3..80` chars), `category` in `["Coding", "System", "Marketing"]`, non-empty trimmed `promptText`, `rating` in `1.0..5.0` (`0.5` step), and `updatedAt <= request.time`.
    - Isolate write paths: edit updates forbid `lastOutput`/`lastLatencyMs`; snapshot updates permit only `lastOutput`, `lastLatencyMs`, and `updatedAt`.
@@ -71,8 +86,7 @@ app/src/main/java/com/example/
 
 ### Android Build & Unit Tests
 ```bash
-./gradlew assembleDebug
-./gradlew :app:testDebugUnitTest
+./gradlew testDebugUnitTest assembleDebug
 ```
 
 ### Firestore Security Rules Emulator Tests (port `8085`)
@@ -83,9 +97,19 @@ firebase emulators:exec --only firestore --project demo-no-project "node --test 
 
 ---
 
+## 2-Minute Viva Demo Checklist
+
+1. **Auth Gate (0:00–0:20):** Sign in with Google via Credential Manager; show circular `UserAvatar` in the Library header.
+2. **Library & Filters (0:20–0:45):** Filter by `Coding`, search a term with no matches to show `"Reset Filter"` only (no Create CTA), reset, and create a new prompt (`title`, `category`, `rating` slider).
+3. **Live Evaluation & Snapshot (0:45–1:25):** Open `TestBenchScreen`, run a prompt, point out the streaming output and icon+text latency badge (`Fast`/`Moderate`/`Slow` + `ms`), then tap **Save Snapshot**.
+4. **Write-Path Isolation & Delete (1:25–1:45):** Edit the prompt's wording/rating and confirm the saved snapshot persists unchanged; delete the test prompt via the mandatory `AlertDialog`.
+5. **Sign-Out & Session Hygiene (1:45–2:00):** Sign out and confirm immediate return to `AuthGateScreen` with zero leaked prompts from the previous user.
+
+---
+
 ## Model Failover & Billing Constraints
 
-- Primary model: `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25s` timeout).
-- Automatic fallback model: `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `35s` timeout) on timeouts, HTTP `429`/`500`/`502`/`503`/`504`, or overload errors (never on `400`/`401`/`403`/App Check failures).
+- Primary model: `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25s` primary timeout).
+- Automatic fallback model: `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `30s` hard ceiling per request, `600ms` bounded backoff) on timeouts, HTTP `429`/`500`/`502`/`503`/`504`, or overload errors (never on `400`/`401`/`403`/App Check failures).
 - **Billing status:** Both `gemini-4-hydrogen` and `gemini-3.5-flash-lite` are listed as requiring **no billing plan** in Firebase AI Logic documentation (image-generation models require Blaze). Because this build environment has no Android emulator/ADB, live device failover execution against the active Firebase project plan has **not** been executed here; use `GeminiEvalService.debugSimulatedPrimaryFault` (`SimulatedPrimaryFault.HTTP_429` / `HTTP_503`, ignored in release builds) on a connected device/emulator to verify runtime failover before demoing.
 - **No secrets in repo:** Do not place API keys, keystore passwords, or release signing credentials in `README.md`, `SPEC_ADDENDUM.md`, or Kotlin source files.

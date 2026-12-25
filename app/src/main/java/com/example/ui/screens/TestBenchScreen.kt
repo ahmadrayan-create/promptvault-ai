@@ -733,7 +733,10 @@ fun TestBenchScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                LatencyBadge(latencyMs = state.displayedLatencyMs)
+                                LatencyBadge(
+                                    latencyMs = state.displayedLatencyMs,
+                                    isLiveStreaming = isRunning,
+                                )
                                 Spacer(modifier = Modifier.weight(1f))
                                 if (!state.displayedOutput.isNullOrBlank()) {
                                     IconButton(

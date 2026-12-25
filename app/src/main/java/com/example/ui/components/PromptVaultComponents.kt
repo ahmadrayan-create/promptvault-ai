@@ -1,12 +1,29 @@
 package com.example.ui.components
 
+import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected as semanticsSelected
+import androidx.compose.ui.semantics.semantics
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -23,7 +40,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.SubcomposeAsyncImage
@@ -313,18 +333,67 @@ fun RatingBadge(
 }
 
 /**
- * Semantic monospace latency badge:
- * < 1000ms = green, 1000..2500ms = amber, > 2500ms = red.
+ * Reads Android's system reduced-motion setting (`ANIMATOR_DURATION_SCALE == 0f`).
+ * Returns true when animations should snap immediately to static states.
+ */
+@Composable
+fun rememberIsReducedMotionEnabled(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        try {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+/**
+ * Tracks whether the host lifecycle is currently started (pauses ambient motion on ON_STOP).
+ */
+@Composable
+fun rememberIsLifecycleStarted(): Boolean {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isStarted = true
+                Lifecycle.Event.ON_STOP -> isStarted = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return isStarted
+}
+
+/**
+ * Color-independent semantic monospace latency badge with icon + tier label + ms:
+ * < 1000ms = Fast (#059669), 1000..2500ms = Moderate (#D97706), > 2500ms = Slow (#DC2626).
+ *
+ * When [isLiveStreaming] is true, smoothly sweeps colors as elapsed ms crosses thresholds
+ * (falling back to instant snap when reduced-motion is enabled).
  */
 @Composable
 fun LatencyBadge(
     latencyMs: Int?,
     modifier: Modifier = Modifier,
     prefix: String? = null,
+    isLiveStreaming: Boolean = false,
 ) {
     if (latencyMs == null) {
         Surface(
-            modifier = modifier,
+            modifier = modifier.semantics {
+                contentDescription = "Latency not tested"
+            },
             shape = CircleShape,
             color = SubtleSurfaceTint,
         ) {
@@ -339,15 +408,24 @@ fun LatencyBadge(
         return
     }
 
-    val (bg, fg, dot) = when {
-        latencyMs < 1000 -> Triple(LatencyFastBg, LatencyFastFg, LatencyFastDot)
-        latencyMs <= 2500 -> Triple(LatencyMidBg, LatencyMidFg, LatencyMidDot)
-        else -> Triple(LatencySlowBg, LatencySlowFg, LatencySlowDot)
+    val reducedMotion = rememberIsReducedMotionEnabled()
+    val (targetBg, targetFg, targetDot, tierLabel, tierIcon) = when {
+        latencyMs < 1000 -> LatencyTierVisual(LatencyFastBg, LatencyFastFg, LatencyFastDot, "Fast", Icons.Rounded.Bolt)
+        latencyMs <= 2500 -> LatencyTierVisual(LatencyMidBg, LatencyMidFg, LatencyMidDot, "Moderate", Icons.Rounded.Schedule)
+        else -> LatencyTierVisual(LatencySlowBg, LatencySlowFg, LatencySlowDot, "Slow", Icons.Rounded.WarningAmber)
     }
-    val label = if (prefix != null) "$prefix $latencyMs ms" else "$latencyMs ms"
+
+    val animSpec = if (isLiveStreaming && !reducedMotion) tween<Color>(durationMillis = 220) else snap()
+    val bg by animateColorAsState(targetValue = targetBg, animationSpec = animSpec, label = "latency_bg")
+    val fg by animateColorAsState(targetValue = targetFg, animationSpec = animSpec, label = "latency_fg")
+    val dot by animateColorAsState(targetValue = targetDot, animationSpec = animSpec, label = "latency_dot")
+
+    val msLabel = if (prefix != null) "$prefix $latencyMs ms" else "$latencyMs ms"
 
     Surface(
-        modifier = modifier,
+        modifier = modifier.semantics(mergeDescendants = true) {
+            contentDescription = "Latency $tierLabel, $latencyMs milliseconds"
+        },
         shape = CircleShape,
         color = bg,
         border = BorderStroke(1.dp, dot.copy(alpha = 0.25f)),
@@ -355,16 +433,16 @@ fun LatencyBadge(
         Row(
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(dot),
+            Icon(
+                imageVector = tierIcon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(12.dp),
             )
             Text(
-                text = label,
+                text = "$tierLabel · $msLabel",
                 style = MonoBadgeStyle,
                 color = fg,
                 maxLines = 1,
@@ -372,6 +450,14 @@ fun LatencyBadge(
         }
     }
 }
+
+private data class LatencyTierVisual(
+    val bg: Color,
+    val fg: Color,
+    val dot: Color,
+    val label: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+)
 
 @Composable
 fun VersionTag(
@@ -403,14 +489,16 @@ fun FilterPillChip(
     testTag: String,
     modifier: Modifier = Modifier,
 ) {
+    val reducedMotion = rememberIsReducedMotionEnabled()
+    val colorSpec = if (reducedMotion) snap<Color>() else spring(stiffness = Spring.StiffnessMediumLow)
     val bgColor by animateColorAsState(
         targetValue = if (selected) IndigoPrimary else FrostedCardWhite,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = colorSpec,
         label = "chip_bg",
     )
     val contentColor by animateColorAsState(
         targetValue = if (selected) Color.White else InkPrimary,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = colorSpec,
         label = "chip_fg",
     )
     val borderColor = if (selected) IndigoPrimary else CardHairline
@@ -419,6 +507,10 @@ fun FilterPillChip(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .testTag(testTag)
+            .semantics {
+                this.semanticsSelected = selected
+                this.contentDescription = "$label category filter"
+            }
             .clip(CircleShape)
             .background(bgColor)
             .clickable(
@@ -448,55 +540,93 @@ fun FilterPillChip(
 }
 
 /**
- * Floating editorial bottom pill dock (`+ Create new`) inspired by the attached bento reference.
+ * Floating editorial bottom pill dock (`+ Create new`).
+ * Optional ambient idle halo pulse runs strictly on the zero-prompts empty state,
+ * pauses on ON_STOP, and disables automatically when reduced-motion is active.
  */
 @Composable
 fun FloatingCreateDock(
     onCreateClick: () -> Unit,
     modifier: Modifier = Modifier,
+    ambientPulseEnabled: Boolean = false,
 ) {
-    Surface(
-        modifier = modifier
-            .testTag("create_prompt_fab")
-            .minimumInteractiveComponentSize()
-            .clip(CircleShape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = ripple(bounded = true),
-                role = Role.Button,
-                onClick = onCreateClick,
+    val reducedMotion = rememberIsReducedMotionEnabled()
+    val isLifecycleStarted = rememberIsLifecycleStarted()
+    val shouldPulse = ambientPulseEnabled && isLifecycleStarted && !reducedMotion
+
+    val pulseAlpha = if (shouldPulse) {
+        val transition = rememberInfiniteTransition(label = "empty_fab_halo")
+        val animated by transition.animateFloat(
+            initialValue = 0.08f,
+            targetValue = 0.34f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1600),
+                repeatMode = RepeatMode.Reverse,
             ),
-        shape = CircleShape,
-        color = InkPrimary,
-        shadowElevation = 6.dp,
-        border = BorderStroke(1.5.dp, SolidCardWhite.copy(alpha = 0.85f)),
+            label = "halo_alpha",
+        )
+        animated
+    } else {
+        0f
+    }
+
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
+        if (pulseAlpha > 0f) {
             Box(
                 modifier = Modifier
-                    .size(22.dp)
+                    .matchParentSize()
+                    .padding(horizontal = 2.dp)
                     .clip(CircleShape)
-                    .background(SolidCardWhite.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center,
+                    .background(IndigoPrimary.copy(alpha = pulseAlpha)),
+            )
+        }
+        Surface(
+            modifier = Modifier
+                .testTag("create_prompt_fab")
+                .minimumInteractiveComponentSize()
+                .padding(if (shouldPulse) 5.dp else 0.dp)
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = ripple(bounded = true),
+                    role = Role.Button,
+                    onClick = onCreateClick,
+                ),
+            shape = CircleShape,
+            color = InkPrimary,
+            shadowElevation = 6.dp,
+            border = BorderStroke(1.5.dp, SolidCardWhite.copy(alpha = 0.85f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp),
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(SolidCardWhite.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = stringResource(R.string.create_new),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    maxLines = 1,
                 )
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Text(
-                text = stringResource(R.string.create_new),
-                style = MaterialTheme.typography.labelLarge,
-                color = Color.White,
-                maxLines = 1,
-            )
         }
     }
 }

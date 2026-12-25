@@ -540,7 +540,7 @@ fun PromptLibraryScreen(
                                         isFiltered = false,
                                         title = stringResource(R.string.empty_vault_title),
                                         message = stringResource(R.string.empty_vault_message),
-                                        buttonLabel = stringResource(R.string.create_new),
+                                        buttonLabel = stringResource(R.string.create_first_prompt),
                                         onButtonClick = onCreatePrompt,
                                     )
                                 } else if (filtered.isEmpty()) {
@@ -604,14 +604,29 @@ fun PromptLibraryScreen(
                     }
                 }
 
-                // Floating bottom action pill
-                FloatingCreateDock(
-                    onCreateClick = onCreatePrompt,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 18.dp),
-                )
+                // Hide Create dock on filtered zero-matches so ONLY "Reset Filter" is shown.
+                val loadedPrompts = (libraryState as? PromptLibraryState.Success)?.prompts
+                val isZeroPrompts = loadedPrompts != null && loadedPrompts.isEmpty()
+                val isFilteredEmpty = loadedPrompts != null && loadedPrompts.isNotEmpty() && run {
+                    val q = searchQuery.trim()
+                    loadedPrompts.none { item ->
+                        selectedFilter.matches(item) && (
+                            q.isEmpty() ||
+                                item.title.contains(q, ignoreCase = true) ||
+                                item.versionNotes.contains(q, ignoreCase = true)
+                            )
+                    }
+                }
+                if (!isFilteredEmpty) {
+                    FloatingCreateDock(
+                        onCreateClick = onCreatePrompt,
+                        ambientPulseEnabled = isZeroPrompts,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 18.dp),
+                    )
+                }
             }
         }
     }

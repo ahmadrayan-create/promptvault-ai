@@ -52,7 +52,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import java.util.Locale
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
@@ -502,6 +505,7 @@ fun PromptFormScreen(
                             RatingBadge(rating = state.rating)
                         }
                         Spacer(modifier = Modifier.height(8.dp))
+                        val ratingLabel = String.format(Locale.US, "%.1f", state.rating)
                         Slider(
                             value = state.rating.toFloat(),
                             onValueChange = viewModel::onRatingChange,
@@ -513,7 +517,11 @@ fun PromptFormScreen(
                                 activeTrackColor = IndigoPrimary,
                                 inactiveTrackColor = IndigoSoftContainer,
                             ),
-                            modifier = Modifier.testTag("prompt_rating_slider"),
+                            modifier = Modifier
+                                .testTag("prompt_rating_slider")
+                                .semantics {
+                                    stateDescription = "$ratingLabel out of 5"
+                                },
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),

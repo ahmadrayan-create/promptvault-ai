@@ -13,6 +13,7 @@
     <string name="library_subtitle">Crafted templates &amp; live latency logs</string>
     <string name="search_placeholder">Search titles or version notes…</string>
     <string name="create_new">Create new</string>
+    <string name="create_first_prompt">Create your first prompt</string>
     <string name="empty_vault_title">Your vault is ready</string>
     <string name="empty_vault_message">Save your first prompt template to track versions, ratings, and live Gemini latency.</string>
     <string name="empty_filter_title">No matching prompts</string>

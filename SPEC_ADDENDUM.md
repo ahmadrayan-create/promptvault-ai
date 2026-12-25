@@ -47,7 +47,7 @@
 
 ## 3. Billing Status & Failover Verification (`gemini-3.5-flash-lite`)
 
-- **Model pair:** Primary `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25_000 ms` timeout) -> Fallback `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `35_000 ms` timeout).
+- **Model pair:** Primary `gemini-4-hydrogen` (`ThinkingLevel.LOW`, `25_000 ms` primary timeout) -> Fallback `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`, `30_000 ms` hard ceiling per request, bounded `600 ms` transient backoff).
 - **Documented billing tier:** Per the Firebase AI Logic model catalog referenced in project configuration, both `gemini-4-hydrogen` and `gemini-3.5-flash-lite` do **not** require a Blaze billing plan (unlike Gemini image-generation models, which require Blaze).
 - **Debug simulation hook:** `GeminiEvalService.debugSimulatedPrimaryFault` (`SimulatedPrimaryFault.NONE | HTTP_429 | HTTP_503`) forces a transient primary failure strictly when `BuildConfig.DEBUG == true`; release builds always ignore it (`GeminiFailoverPolicy.resolveSimulatedFault`).
 - **Verification boundary (honest status):** Automated JVM tests verify that simulated `429`/`503` faults classify as transient in debug builds and are suppressed in release builds. Because the build environment has **no Android emulator or ADB**, a live end-to-end Firebase backend call confirming the active project's runtime quota/billing behavior on `gemini-3.5-flash-lite` could **not** be executed here. Before the viva demo, run one live debug test with `debugSimulatedPrimaryFault = SimulatedPrimaryFault.HTTP_503` on a connected device/emulator to confirm `gemini-3.5-flash-lite` responds without a billing gate; if blocked, switch `FALLBACK_MODEL` to `gemini-3.8-flash` (`ThinkingLevel.LOW`).
@@ -60,5 +60,20 @@
 2. **Why Google Sign-In via Credential Manager instead of Email/Password?** Eliminates password storage, reset flows, and weak-credential handling while binding every Firestore read/write directly to a verified Firebase Auth UID.
 3. **Why Firebase AI Logic + App Check instead of a raw REST API key?** Client-embedded API keys can be extracted from APKs. App Check (`DebugAppCheckProviderFactory` in debug, `PlayIntegrityAppCheckProviderFactory` in release) attests app identity on Google's servers with zero secrets in source control.
 4. **Why a named Firestore database (`R.string.firestore_database_id`)?** The provisioned backend isolates this project in its own named database; binding explicitly at the repository boundary prevents accidental writes to an unprovisioned `(default)` database.
-5. **How is edit-vs-snapshot write-path isolation enforced?** Enforced on both client and server: `PromptRepository.updatePrompt` omits `lastOutput`/`lastLatencyMs`, `saveSnapshot` writes only `lastOutput`/`lastLatencyMs`/`updatedAt`, and `firestore.rules` rejects mixed updates via `diff(existing()).affectedKeys()`.
-6. **How is latency measured and colored?** `SystemClock.elapsedRealtime()` captures monotonic round-trip duration from request start through streaming completion, rendered in `JetBrains Mono` pills locked to `#059669` (`< 1000 ms`), `#D97706` (`1000–2500 ms`), and `#DC2626` (`> 2500 ms`).
+5. **How are concurrency, delete races, and write-path isolation enforced?** Enforced on both client and server: `PromptPayloadBuilder` builds strict edit vs. snapshot payloads using `FieldValue.serverTimestamp()` (never client wall-clock time), `PromptRepository` executes both inside `db.runTransaction` with `transaction.update(...)` (never `.set()`) and existence guards (`PromptNotFoundException`), and `firestore.rules` rejects mixed updates via `diff(existing()).affectedKeys()`. `SessionScopeHolder` cancels UID-scoped coroutines synchronously on sign-out, while `RequestCoalescer` coalesces duplicate Run taps into a single network request.
+6. **How is latency measured, colored, and kept accessible?** `SystemClock.elapsedRealtime()` captures monotonic round-trip duration from request start through streaming completion, rendered in `JetBrains Mono` pills locked to `#059669` (`Fast`, `< 1000 ms`), `#D97706` (`Moderate`, `1000–2500 ms`), and `#DC2626` (`Slow`, `> 2500 ms`), always paired with an icon and tier label for color-independent readability. The rating slider exposes TalkBack `stateDescription`, and both micro-interactions (live latency color sweep and zero-prompts ambient FAB halo) honor `Settings.Global.ANIMATOR_DURATION_SCALE == 0f` and `Lifecycle.Event.ON_STOP`.
+7. **How are malformed categories and error states handled?** Out-of-enum categories route to a visible `Uncategorized` bucket and filter chip (`LibraryFilter.Uncategorized`) while normalizing model writes to `Coding`. Errors separate into a persistent `OfflineStatusBanner`, forced re-auth with zero retry/failover on `401`/`403`, and manual `Retry` on `429`/`5xx`/timeouts (`"Request timed out — model may be under load"`).
+
+---
+
+## 5. Deferred Enhancements (Requires CS-281 Instructor Approval)
+
+The following additive enhancements extend beyond the locked 4-screen PDF specification and are **deliberately NOT implemented** in production UI, ViewModels, or Firestore schema pending explicit CS-281 instructor sign-off:
+
+| ID | Proposed Enhancement | Status | Reason Deferred |
+| :--- | :--- | :--- | :--- |
+| **#17** | Previous-version prompt wording diff (`promptText` before/after comparison) | **Deferred (Not Implemented)** | Would require storing extra history fields in Firestore (`prompts` schema lock) and adding comparison chrome beyond §4.3–4.4. |
+| **#18** | Last-5 rolling latency sparkline chart | **Deferred (Not Implemented)** | Would require persisting a latency ring buffer array in Firestore and adding chart visualization beyond §4.2 / §5. |
+
+If approved for a post-viva iteration, both must ship with updated `firestore.rules` schema validation and `firestore.test.js` emulator assertions before enabling in UI.
+
