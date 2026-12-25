@@ -99,15 +99,44 @@ test("Owner create: valid Kotlin payload succeeds; bad fields/extra keys/spoofed
     )
   );
 
-  // Reject title shorter than 3 chars or invalid category or non-0.5 rating step
+  // Reject title shorter than 3 chars, longer than 80 chars, or untrimmed
   await assertFails(
     aliceDb.collection("prompts").doc("prompt_short").set(
       validCreatePayload(ALICE_UID, { title: "Hi" })
     )
   );
   await assertFails(
+    aliceDb.collection("prompts").doc("prompt_long").set(
+      validCreatePayload(ALICE_UID, { title: "A".repeat(81) })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("prompts").doc("prompt_untrimmed").set(
+      validCreatePayload(ALICE_UID, { title: "  Leading Space  " })
+    )
+  );
+
+  // Reject blank/whitespace-only promptText
+  await assertFails(
+    aliceDb.collection("prompts").doc("prompt_empty_body").set(
+      validCreatePayload(ALICE_UID, { promptText: "   " })
+    )
+  );
+
+  // Reject invalid category, out-of-range rating, and non-0.5 rating step
+  await assertFails(
     aliceDb.collection("prompts").doc("prompt_cat").set(
       validCreatePayload(ALICE_UID, { category: "Finance" })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("prompts").doc("prompt_rating_low").set(
+      validCreatePayload(ALICE_UID, { rating: 0.5 })
+    )
+  );
+  await assertFails(
+    aliceDb.collection("prompts").doc("prompt_rating_high").set(
+      validCreatePayload(ALICE_UID, { rating: 5.5 })
     )
   );
   await assertFails(
@@ -150,12 +179,52 @@ test("Split update paths: Edit Prompt and Save Snapshot enforced separately", as
     })
   );
 
+  // Reject edit-write attempting to forge lastOutput alone or lastLatencyMs alone
+  await assertFails(
+    docRef.update({
+      title: "Forged Output Edit",
+      lastOutput: "Forged value",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      title: "Forged Latency Edit",
+      lastLatencyMs: 12,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
   // Reject mixing Save Snapshot fields and Edit fields in one update
   await assertFails(
     docRef.update({
       title: "Mixed Update",
       lastOutput: "Should fail",
       lastLatencyMs: 500,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Reject snapshot update attempting to mutate rating
+  await assertFails(
+    docRef.update({
+      lastOutput: "Valid output",
+      lastLatencyMs: 420,
+      rating: 1.0,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Reject out-of-range rating or category on update
+  await assertFails(
+    docRef.update({
+      rating: 6.0,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      category: "General",
       updatedAt: new Date(Date.now() - 200),
     })
   );

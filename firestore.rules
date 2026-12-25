@@ -25,9 +25,9 @@ service cloud.firestore {
 
     function isValidPrompt(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
-             data.title is string && data.title.size() >= 3 && data.title.size() <= 80 &&
+             data.title is string && data.title == data.title.trim() && data.title.size() >= 3 && data.title.size() <= 80 &&
              data.category in ['Coding', 'System', 'Marketing'] &&
-             data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 20000 &&
+             data.promptText is string && data.promptText.trim().size() >= 1 && data.promptText.size() <= 20000 &&
              (!('versionNotes' in data) || (data.versionNotes is string && data.versionNotes.size() <= 500)) &&
              data.rating is number && data.rating >= 1.0 && data.rating <= 5.0 &&
              ((data.rating * 2) % 1) == 0 &&
@@ -37,9 +37,10 @@ service cloud.firestore {
     }
 
     function isEditPromptAction() {
-      return incoming().diff(existing()).affectedKeys().hasOnly([
+      let changed = incoming().diff(existing()).affectedKeys();
+      return changed.hasOnly([
         'title', 'category', 'promptText', 'versionNotes', 'rating', 'updatedAt'
-      ]);
+      ]) && !changed.hasAny(['lastOutput', 'lastLatencyMs']);
     }
 
     function isSaveSnapshotAction() {

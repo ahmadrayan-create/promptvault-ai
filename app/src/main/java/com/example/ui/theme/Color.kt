@@ -23,18 +23,18 @@ val InkTertiary = Color(0xFF7B879E)
 val ErrorRed = Color(0xFFDC2626)
 val ErrorContainerSoft = Color(0xFFFEF2F2)
 
-// Semantic Latency Badges
+// Semantic Latency Badges (locked: <1000ms #059669, 1000-2500ms #D97706, >2500ms #DC2626)
 val LatencyFastBg = Color(0xFFECFDF5)
-val LatencyFastFg = Color(0xFF047857)
-val LatencyFastDot = Color(0xFF10B981)
+val LatencyFastFg = Color(0xFF059669)
+val LatencyFastDot = Color(0xFF059669)
 
 val LatencyMidBg = Color(0xFFFFFBEB)
-val LatencyMidFg = Color(0xFFB45309)
-val LatencyMidDot = Color(0xFFF59E0B)
+val LatencyMidFg = Color(0xFFD97706)
+val LatencyMidDot = Color(0xFFD97706)
 
 val LatencySlowBg = Color(0xFFFEF2F2)
-val LatencySlowFg = Color(0xFFB91C1C)
-val LatencySlowDot = Color(0xFFEF4444)
+val LatencySlowFg = Color(0xFFDC2626)
+val LatencySlowDot = Color(0xFFDC2626)
 
 // Category Pastel Pills
 val CatCodingBg = Color(0xFFE7F0FF)
@@ -45,6 +45,9 @@ val CatSystemFg = Color(0xFF5B21B6)
 
 val CatMarketingBg = Color(0xFFFCECF2)
 val CatMarketingFg = Color(0xFF9D174D)
+
+val CatUncategorizedBg = Color(0xFFEEF2F7)
+val CatUncategorizedFg = Color(0xFF475569)
 
 val RatingStarGold = Color(0xFFEAB308)
 val RatingPillBg = Color(0xFFFFF9E6)

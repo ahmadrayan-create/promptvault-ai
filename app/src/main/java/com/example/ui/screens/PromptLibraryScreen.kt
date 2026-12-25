@@ -73,6 +73,7 @@ import com.example.data.model.LibraryFilter
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptLibraryState
 import com.example.data.repository.PromptDataSource
+import com.example.data.repository.SessionScopeHolder
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.CategoryBadge
@@ -83,7 +84,9 @@ import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.GuestModeBadge
 import com.example.ui.components.GuestModeSyncBanner
 import com.example.ui.components.LatencyBadge
+import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.RatingBadge
+import com.example.ui.components.UserAvatar
 import com.example.ui.components.VersionTag
 import com.example.ui.theme.CardHairline
 import com.example.ui.theme.FrostedCardWhite
@@ -109,7 +112,10 @@ import kotlinx.coroutines.launch
 class PromptLibraryViewModel(
     private val userId: String,
     private val repository: PromptDataSource,
+    private val sessionScopeHolder: SessionScopeHolder? = null,
 ) : ViewModel() {
+
+    private val activeScope = sessionScopeHolder?.scope ?: viewModelScope
 
     val libraryState: StateFlow<PromptLibraryState> = repository.observePrompts(userId)
         .map<List<PromptItem>, PromptLibraryState> { PromptLibraryState.Success(it) }
@@ -126,7 +132,7 @@ class PromptLibraryViewModel(
             )
         }
         .stateIn(
-            scope = viewModelScope,
+            scope = activeScope,
             started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = PromptLibraryState.Loading,
         )
@@ -168,7 +174,10 @@ class PromptLibraryViewModel(
 fun PromptLibraryScreen(
     viewModel: PromptLibraryViewModel,
     userEmail: String?,
+    userDisplayName: String? = null,
+    userPhotoUrl: String? = null,
     isGuestMode: Boolean,
+    isOnline: Boolean = true,
     isUpgradeBusy: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onCreatePrompt: () -> Unit,
@@ -270,8 +279,7 @@ fun PromptLibraryScreen(
                                 GuestModeBadge()
                             } else {
                                 Text(
-                                    text = userEmail?.takeIf { it.isNotBlank() }
-                                        ?: stringResource(R.string.library_subtitle),
+                                    text = stringResource(R.string.library_subtitle),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = InkSecondary,
                                     maxLines = 1,
@@ -279,28 +287,49 @@ fun PromptLibraryScreen(
                                 )
                             }
                         }
-                        Surface(
-                            shape = CircleShape,
-                            color = Color.White.copy(alpha = 0.72f),
-                            border = BorderStroke(1.dp, CardHairline),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            IconButton(
-                                onClick = { showSignOutDialog = true },
-                                enabled = !isUpgradeBusy,
-                                modifier = Modifier.testTag(
-                                    if (isGuestMode) "exit_guest_button" else "sign_out_button",
-                                ),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = stringResource(
-                                        if (isGuestMode) R.string.cd_exit_guest else R.string.cd_sign_out,
-                                    ),
-                                    tint = InkPrimary,
-                                    modifier = Modifier.size(20.dp),
+                            if (!isGuestMode) {
+                                UserAvatar(
+                                    photoUrl = userPhotoUrl,
+                                    displayName = userDisplayName,
+                                    email = userEmail,
+                                    size = 38.dp,
                                 )
                             }
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.White.copy(alpha = 0.72f),
+                                border = BorderStroke(1.dp, CardHairline),
+                            ) {
+                                IconButton(
+                                    onClick = { showSignOutDialog = true },
+                                    enabled = !isUpgradeBusy,
+                                    modifier = Modifier.testTag(
+                                        if (isGuestMode) "exit_guest_button" else "sign_out_button",
+                                    ),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = stringResource(
+                                            if (isGuestMode) R.string.cd_exit_guest else R.string.cd_sign_out,
+                                        ),
+                                        tint = InkPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
                         }
+                    }
+
+                    if (!isOnline && !isGuestMode) {
+                        OfflineStatusBanner(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                        )
                     }
 
                     if (isGuestMode) {
@@ -362,12 +391,22 @@ fun PromptLibraryScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Category Filter Pills
+                    // Category Filter Pills (show Uncategorized chip when out-of-enum docs exist)
+                    val hasUncategorized = (libraryState as? PromptLibraryState.Success)
+                        ?.prompts
+                        ?.any { it.isUncategorized } == true
+                    val visibleFilters = remember(hasUncategorized, selectedFilter) {
+                        if (hasUncategorized || selectedFilter == LibraryFilter.Uncategorized) {
+                            LibraryFilter.entries
+                        } else {
+                            LibraryFilter.entries.filter { it != LibraryFilter.Uncategorized }
+                        }
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(LibraryFilter.entries, key = { it.name }) { filter ->
+                        items(visibleFilters, key = { it.name }) { filter ->
                             FilterPillChip(
                                 label = filter.label,
                                 selected = selectedFilter == filter,
@@ -488,7 +527,7 @@ fun PromptLibraryScreen(
                                 val query = searchQuery.trim()
                                 val filtered = remember(allPrompts, query, selectedFilter) {
                                     allPrompts.filter { item ->
-                                        val matchesCat = selectedFilter.matches(item.resolvedCategory())
+                                        val matchesCat = selectedFilter.matches(item)
                                         val matchesText = query.isEmpty() ||
                                             item.title.contains(query, ignoreCase = true) ||
                                             item.versionNotes.contains(query, ignoreCase = true)
@@ -602,7 +641,10 @@ private fun PromptBentoCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            CategoryBadge(category = prompt.resolvedCategory())
+            CategoryBadge(
+                category = prompt.resolvedCategory(),
+                isUncategorized = prompt.isUncategorized,
+            )
             RatingBadge(rating = prompt.safeRating())
             Spacer(modifier = Modifier.weight(1f))
             LatencyBadge(latencyMs = prompt.lastLatencyMs)

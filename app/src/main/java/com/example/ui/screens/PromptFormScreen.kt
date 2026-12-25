@@ -60,11 +60,15 @@ import com.example.R
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptFormValidator
 import com.example.data.model.PromptItem
+import com.example.data.model.PromptNotFoundException
 import com.example.data.repository.PromptDataSource
+import com.example.data.repository.SessionScopeHolder
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.FrostedBentoCard
+import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.RatingBadge
+import androidx.compose.runtime.LaunchedEffect
 import com.example.ui.theme.CardHairline
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoftContainer
@@ -96,7 +100,10 @@ data class PromptFormUiState(
 class PromptFormViewModel(
     private val repository: PromptDataSource,
     initialPrompt: PromptItem?,
+    private val sessionScopeHolder: SessionScopeHolder? = null,
 ) : ViewModel() {
+
+    private val activeScope = sessionScopeHolder?.scope ?: viewModelScope
 
     private val _uiState = MutableStateFlow(
         if (initialPrompt != null) {
@@ -113,6 +120,25 @@ class PromptFormViewModel(
         },
     )
     val uiState: StateFlow<PromptFormUiState> = _uiState.asStateFlow()
+
+    private val _missingPromptMessage = MutableStateFlow<String?>(null)
+    val missingPromptMessage: StateFlow<String?> = _missingPromptMessage.asStateFlow()
+
+    init {
+        val editId = initialPrompt?.id
+        if (!editId.isNullOrBlank()) {
+            activeScope.launch {
+                val existsResult = repository.documentExists(editId)
+                if (existsResult.getOrNull() == false) {
+                    _missingPromptMessage.value = "This prompt was deleted"
+                }
+            }
+        }
+    }
+
+    fun consumeMissingPromptMessage() {
+        _missingPromptMessage.value = null
+    }
 
     fun onTitleChange(value: String) {
         _uiState.update { it.copy(title = value.take(PromptItem.MAX_TITLE_LEN), titleError = null) }
@@ -152,7 +178,7 @@ class PromptFormViewModel(
         val cleanPrompt = validation.cleanPrompt
 
         _uiState.update { it.copy(isSaving = true) }
-        viewModelScope.launch {
+        activeScope.launch {
             val result = if (current.editingPromptId != null) {
                 repository.updatePrompt(
                     promptId = current.editingPromptId,
@@ -172,6 +198,7 @@ class PromptFormViewModel(
                 ).map { }
             }
 
+            if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
             _uiState.update { it.copy(isSaving = false) }
             result.onSuccess {
                 val msg = when {
@@ -182,13 +209,17 @@ class PromptFormViewModel(
                 }
                 onSuccess(msg)
             }.onFailure { err ->
-                onError(
-                    if (repository.isLocalOnly) {
-                        "Failed to save local prompt. Please check inputs and try again."
-                    } else {
-                        friendlyFirestoreMessage(err, "Failed to save prompt.")
-                    },
-                )
+                if (err is PromptNotFoundException) {
+                    _missingPromptMessage.value = "This prompt no longer exists"
+                } else {
+                    onError(
+                        if (repository.isLocalOnly) {
+                            "Failed to save local prompt. Please check inputs and try again."
+                        } else {
+                            friendlyFirestoreMessage(err, "Failed to save prompt.")
+                        },
+                    )
+                }
             }
         }
     }
@@ -199,13 +230,26 @@ class PromptFormViewModel(
 fun PromptFormScreen(
     viewModel: PromptFormViewModel,
     isGuestMode: Boolean,
+    isOnline: Boolean = true,
     snackbarHostState: SnackbarHostState,
     onNavigateBack: () -> Unit,
     onSaved: (message: String) -> Unit,
+    onPromptDeleted: (message: String) -> Unit = { msg ->
+        onNavigateBack()
+    },
     onShowMessage: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val missingPromptMessage by viewModel.missingPromptMessage.collectAsStateWithLifecycle()
     var categoryExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(missingPromptMessage) {
+        val msg = missingPromptMessage
+        if (msg != null) {
+            viewModel.consumeMissingPromptMessage()
+            onPromptDeleted(msg)
+        }
+    }
 
     BackHandler(enabled = !state.isSaving) {
         onNavigateBack()
@@ -272,6 +316,14 @@ fun PromptFormScreen(
                             color = InkSecondary,
                         )
                     }
+                }
+
+                if (!isOnline && !isGuestMode) {
+                    OfflineStatusBanner(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                    )
                 }
 
                 Column(

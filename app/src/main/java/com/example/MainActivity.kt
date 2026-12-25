@@ -23,10 +23,12 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalContext
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.model.PromptItem
+import com.example.data.network.ConnectivityMonitor
 import com.example.data.network.GeminiEvalService
 import com.example.data.network.configureAppCheck
 import com.example.data.repository.GUEST_SESSION_KEY
@@ -35,6 +37,7 @@ import com.example.data.repository.GuestPromptRepository
 import com.example.data.repository.GuestUpgradeCoordinator
 import com.example.data.repository.PromptDataSource
 import com.example.data.repository.PromptRepository
+import com.example.data.repository.SessionScopeHolder
 import com.example.data.repository.attemptAutoSignIn
 import com.example.data.repository.authSessionKey
 import com.example.data.repository.onGoogleSignInClicked
@@ -61,14 +64,39 @@ private sealed interface VaultRoute {
 }
 
 /**
- * Holds Guest Mode selection and post-upgrade SnackBar banner across configuration changes
- * without leaking any prompt data between `guest:local` and `auth:${uid}`.
+ * Holds Guest Mode selection, active UID-scoped [SessionScopeHolder], and post-upgrade
+ * SnackBar banner across configuration changes without leaking any prompt data or in-flight
+ * Gemini/Firestore coroutines between sessions.
  */
 internal class SessionCoordinatorViewModel : ViewModel() {
     var isGuestSessionActive by mutableStateOf(false)
         private set
     var pendingStatusMessage by mutableStateOf<String?>(null)
         private set
+
+    private var activeScopeHolder: SessionScopeHolder? = null
+
+    fun ensureSessionScope(sessionKey: String, ownerId: String): SessionScopeHolder {
+        val current = activeScopeHolder
+        if (current != null && current.sessionKey == sessionKey && current.isSessionActive) {
+            return current
+        }
+        // Synchronously cancel prior user's scope before creating the next user's scope.
+        current?.cancelSynchronously()
+        return SessionScopeHolder(sessionKey = sessionKey, ownerId = ownerId).also {
+            activeScopeHolder = it
+        }
+    }
+
+    fun cancelActiveSessionSynchronously() {
+        activeScopeHolder?.cancelSynchronously()
+        activeScopeHolder = null
+    }
+
+    override fun onCleared() {
+        cancelActiveSessionSynchronously()
+        super.onCleared()
+    }
 
     fun enterGuestMode() {
         isGuestSessionActive = true
@@ -117,6 +145,11 @@ private fun PromptVaultRoot() {
         },
     )
 
+    val connectivityFlow = remember(context) { ConnectivityMonitor.observeIsOnline(context) }
+    val isOnline by connectivityFlow.collectAsStateWithLifecycle(
+        initialValue = remember(context) { ConnectivityMonitor.isCurrentlyOnline(context) },
+    )
+
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     var isUpgradeBusy by remember { mutableStateOf(false) }
     var showUpgradeDialog by remember { mutableStateOf(false) }
@@ -127,8 +160,14 @@ private fun PromptVaultRoot() {
 
     DisposableEffect(Unit) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-            if (auth.currentUser != null) {
+            val nextUser = auth.currentUser
+            val previousUid = currentUser?.uid
+            if (nextUser?.uid != previousUid) {
+                // Cancel old user's listeners & in-flight Gemini calls synchronously on switch.
+                sessionCoordinator.cancelActiveSessionSynchronously()
+            }
+            currentUser = nextUser
+            if (nextUser != null) {
                 sessionCoordinator.exitGuestMode()
             }
         }
@@ -292,19 +331,28 @@ private fun PromptVaultRoot() {
     when {
         user != null -> {
             val sessionKey = authSessionKey(user.uid)
+            val sessionScopeHolder = remember(sessionKey) {
+                sessionCoordinator.ensureSessionScope(sessionKey = sessionKey, ownerId = user.uid)
+            }
             // Hard-reset ViewModels, repositories, and snapshot listeners across account switches.
             key(sessionKey) {
                 VaultShell(
                     sessionKey = sessionKey,
                     ownerId = user.uid,
                     userEmail = user.email,
+                    userDisplayName = user.displayName,
+                    userPhotoUrl = user.photoUrl?.toString(),
                     isGuestMode = false,
+                    isOnline = isOnline,
                     isUpgradeBusy = isUpgradeBusy,
+                    sessionScopeHolder = sessionScopeHolder,
                     repositoryFactory = { PromptRepository(context.applicationContext) },
                     evalServiceFactory = { GeminiEvalService(context.applicationContext) },
                     pendingStatusMessage = sessionCoordinator.pendingStatusMessage,
                     onConsumePendingMessage = { sessionCoordinator.consumeStatusMessage() },
                     onSignOut = {
+                        // Cancel active scope & listeners synchronously BEFORE signing out.
+                        sessionCoordinator.cancelActiveSessionSynchronously()
                         performSignOut(
                             credentialManager = credentialManager,
                             scope = scope,
@@ -320,6 +368,9 @@ private fun PromptVaultRoot() {
         }
 
         sessionCoordinator.isGuestSessionActive -> {
+            val guestScopeHolder = remember(GUEST_SESSION_KEY) {
+                sessionCoordinator.ensureSessionScope(sessionKey = GUEST_SESSION_KEY, ownerId = GUEST_USER_ID)
+            }
             LaunchedEffect(GUEST_SESSION_KEY) {
                 guestRepository.ensureSeeded()
             }
@@ -329,13 +380,18 @@ private fun PromptVaultRoot() {
                     sessionKey = GUEST_SESSION_KEY,
                     ownerId = GUEST_USER_ID,
                     userEmail = null,
+                    userDisplayName = null,
+                    userPhotoUrl = null,
                     isGuestMode = true,
+                    isOnline = isOnline,
                     isUpgradeBusy = isUpgradeBusy,
+                    sessionScopeHolder = guestScopeHolder,
                     repositoryFactory = { guestRepository },
                     evalServiceFactory = { null },
                     pendingStatusMessage = pendingGuestMessage,
                     onConsumePendingMessage = { pendingGuestMessage = null },
                     onSignOut = {
+                        sessionCoordinator.cancelActiveSessionSynchronously()
                         sessionCoordinator.exitGuestMode()
                     },
                     onSignInToSync = {
@@ -398,8 +454,12 @@ private fun VaultShell(
     sessionKey: String,
     ownerId: String,
     userEmail: String?,
+    userDisplayName: String?,
+    userPhotoUrl: String?,
     isGuestMode: Boolean,
+    isOnline: Boolean,
     isUpgradeBusy: Boolean,
+    sessionScopeHolder: SessionScopeHolder,
     repositoryFactory: () -> PromptDataSource,
     evalServiceFactory: () -> GeminiEvalService?,
     pendingStatusMessage: String? = null,
@@ -423,7 +483,7 @@ private fun VaultShell(
     val libraryViewModel: PromptLibraryViewModel = viewModel(
         key = "library_$sessionKey",
         factory = viewModelFactory {
-            initializer { PromptLibraryViewModel(ownerId, repository) }
+            initializer { PromptLibraryViewModel(ownerId, repository, sessionScopeHolder) }
         },
     )
 
@@ -453,7 +513,10 @@ private fun VaultShell(
                 PromptLibraryScreen(
                     viewModel = libraryViewModel,
                     userEmail = userEmail,
+                    userDisplayName = userDisplayName,
+                    userPhotoUrl = userPhotoUrl,
                     isGuestMode = isGuestMode,
+                    isOnline = isOnline,
                     isUpgradeBusy = isUpgradeBusy,
                     snackbarHostState = snackbarHostState,
                     onCreatePrompt = navViewModel::openCreateForm,
@@ -469,15 +532,20 @@ private fun VaultShell(
                 val formViewModel: PromptFormViewModel = viewModel(
                     key = "form_${sessionKey}_${activeRoute.sessionKey}",
                     factory = viewModelFactory {
-                        initializer { PromptFormViewModel(repository, activeRoute.prompt) }
+                        initializer { PromptFormViewModel(repository, activeRoute.prompt, sessionScopeHolder) }
                     },
                 )
                 PromptFormScreen(
                     viewModel = formViewModel,
                     isGuestMode = isGuestMode,
+                    isOnline = isOnline,
                     snackbarHostState = snackbarHostState,
                     onNavigateBack = navViewModel::openLibrary,
                     onSaved = { msg ->
+                        navViewModel.openLibrary()
+                        showMessage(msg)
+                    },
+                    onPromptDeleted = { msg ->
                         navViewModel.openLibrary()
                         showMessage(msg)
                     },
@@ -489,16 +557,24 @@ private fun VaultShell(
                 val testViewModel: TestBenchViewModel = viewModel(
                     key = "bench_${sessionKey}_${activeRoute.sessionKey}",
                     factory = viewModelFactory {
-                        initializer { TestBenchViewModel(activeRoute.prompt, repository, evalService) }
+                        initializer {
+                            TestBenchViewModel(activeRoute.prompt, repository, evalService, sessionScopeHolder)
+                        }
                     },
                 )
                 TestBenchScreen(
                     viewModel = testViewModel,
                     isGuestMode = isGuestMode,
+                    isOnline = isOnline,
                     isUpgradeBusy = isUpgradeBusy,
                     snackbarHostState = snackbarHostState,
                     onNavigateBack = navViewModel::openLibrary,
                     onSignInToRunClick = onSignInToSync,
+                    onPromptDeleted = { msg ->
+                        navViewModel.openLibrary()
+                        showMessage(msg)
+                    },
+                    onReauthRequired = onSignOut,
                     onShowMessage = ::showMessage,
                 )
             }

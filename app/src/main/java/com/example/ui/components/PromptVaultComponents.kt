@@ -24,6 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.SubcomposeAsyncImage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +63,8 @@ import com.example.ui.theme.CatMarketingBg
 import com.example.ui.theme.CatMarketingFg
 import com.example.ui.theme.CatSystemBg
 import com.example.ui.theme.CatSystemFg
+import com.example.ui.theme.CatUncategorizedBg
+import com.example.ui.theme.CatUncategorizedFg
 import com.example.ui.theme.CloudSurface
 import com.example.ui.theme.FrostedCardWhite
 import com.example.ui.theme.IndigoPrimary
@@ -151,11 +156,16 @@ fun FrostedBentoCard(
 fun CategoryBadge(
     category: PromptCategory,
     modifier: Modifier = Modifier,
+    isUncategorized: Boolean = false,
 ) {
-    val (bg, fg) = when (category) {
-        PromptCategory.Coding -> CatCodingBg to CatCodingFg
-        PromptCategory.System -> CatSystemBg to CatSystemFg
-        PromptCategory.Marketing -> CatMarketingBg to CatMarketingFg
+    val (bg, fg, label) = if (isUncategorized) {
+        Triple(CatUncategorizedBg, CatUncategorizedFg, "Uncategorized")
+    } else {
+        when (category) {
+            PromptCategory.Coding -> Triple(CatCodingBg, CatCodingFg, category.label)
+            PromptCategory.System -> Triple(CatSystemBg, CatSystemFg, category.label)
+            PromptCategory.Marketing -> Triple(CatMarketingBg, CatMarketingFg, category.label)
+        }
     }
     Surface(
         modifier = modifier,
@@ -163,11 +173,110 @@ fun CategoryBadge(
         color = bg,
     ) {
         Text(
-            text = category.label,
+            text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
             color = fg,
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/**
+ * Persistent non-blocking top banner shown whenever connectivity is lost.
+ * Automatically clears once [ConnectivityMonitor] reports connectivity restored.
+ */
+@Composable
+fun OfflineStatusBanner(
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.testTag("offline_status_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFFFFFBEB),
+        border = BorderStroke(1.dp, LatencyMidDot.copy(alpha = 0.4f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WifiOff,
+                contentDescription = null,
+                tint = LatencyMidFg,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "You're offline — changes sync when reconnected",
+                style = MaterialTheme.typography.labelMedium,
+                color = LatencyMidFg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Circular Google profile avatar with styled initial fallback when photoUrl is null or fails.
+ */
+@Composable
+fun UserAvatar(
+    photoUrl: String?,
+    displayName: String?,
+    email: String?,
+    modifier: Modifier = Modifier,
+    size: Dp = 36.dp,
+) {
+    val initial = remember(displayName, email) {
+        displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+            ?: email?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+            ?: "U"
+    }
+    val contentDesc = remember(displayName, email) {
+        val label = displayName?.takeIf { it.isNotBlank() }
+            ?: email?.takeIf { it.isNotBlank() }
+            ?: "Signed-in user"
+        "Profile avatar for $label"
+    }
+
+    Surface(
+        modifier = modifier.size(size).testTag("user_profile_avatar"),
+        shape = CircleShape,
+        color = Color(0xFFECEEFF),
+        border = BorderStroke(1.dp, CardHairline),
+    ) {
+        if (!photoUrl.isNullOrBlank()) {
+            SubcomposeAsyncImage(
+                model = photoUrl,
+                contentDescription = contentDesc,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                error = {
+                    AvatarInitialFallback(initial = initial)
+                },
+                loading = {
+                    AvatarInitialFallback(initial = initial)
+                },
+            )
+        } else {
+            AvatarInitialFallback(initial = initial)
+        }
+    }
+}
+
+@Composable
+private fun AvatarInitialFallback(initial: String) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = initial,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = Color(0xFF2B278F),
+            maxLines = 1,
         )
     }
 }

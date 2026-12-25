@@ -6,6 +6,7 @@ import com.example.data.model.PromptItem
 import com.example.data.model.mapRawPromptFields
 import com.example.data.network.GeminiEvalException
 import com.example.data.network.GeminiFailoverPolicy
+import com.example.data.network.SimulatedPrimaryFault
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -167,5 +168,20 @@ class PromptVaultUnitTest {
 
         val mappedOffline = GeminiFailoverPolicy.mapToUserError(IOException("Unable to resolve host"))
         assertTrue(mappedOffline.isOffline)
+    }
+
+    @Test
+    fun simulatedPrimaryFault_triggersTransientFailoverOnlyInDebug() {
+        val fault429 = GeminiFailoverPolicy.resolveSimulatedFault(SimulatedPrimaryFault.HTTP_429, isDebugBuild = true)
+        val fault503 = GeminiFailoverPolicy.resolveSimulatedFault(SimulatedPrimaryFault.HTTP_503, isDebugBuild = true)
+        val faultNone = GeminiFailoverPolicy.resolveSimulatedFault(SimulatedPrimaryFault.NONE, isDebugBuild = true)
+
+        assertTrue(fault429 != null && GeminiFailoverPolicy.isTransientFailure(fault429))
+        assertTrue(fault503 != null && GeminiFailoverPolicy.isTransientFailure(fault503))
+        assertNull(faultNone)
+
+        // Release builds must always ignore simulation flags.
+        assertNull(GeminiFailoverPolicy.resolveSimulatedFault(SimulatedPrimaryFault.HTTP_429, isDebugBuild = false))
+        assertNull(GeminiFailoverPolicy.resolveSimulatedFault(SimulatedPrimaryFault.HTTP_503, isDebugBuild = false))
     }
 }

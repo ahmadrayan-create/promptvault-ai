@@ -41,6 +41,7 @@ data class GuestPromptEntity(
         lastOutput = lastOutput,
         lastLatencyMs = lastLatencyMs?.takeIf { it >= 0 },
         updatedAt = Timestamp(Date(updatedAtMillis)),
+        originalCategory = category.trim().takeIf { it.isNotEmpty() },
     )
 }
 
@@ -54,6 +55,9 @@ interface GuestPromptDao {
 
     @Query("SELECT COUNT(*) FROM guest_prompts")
     suspend fun count(): Int
+
+    @Query("SELECT EXISTS(SELECT 1 FROM guest_prompts WHERE id = :id)")
+    suspend fun exists(id: String): Boolean
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: GuestPromptEntity)

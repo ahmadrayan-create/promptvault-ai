@@ -69,18 +69,24 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import androidx.compose.runtime.LaunchedEffect
 import com.example.R
+import com.example.data.model.EvalErrorCategory
 import com.example.data.model.EvalRunState
 import com.example.data.model.PromptItem
+import com.example.data.model.PromptNotFoundException
 import com.example.data.network.GeminiEvalException
 import com.example.data.network.GeminiEvalService
+import com.example.data.network.RequestCoalescer
 import com.example.data.repository.PromptDataSource
+import com.example.data.repository.SessionScopeHolder
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.CategoryBadge
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.GuestModeBadge
 import com.example.ui.components.LatencyBadge
+import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.RatingBadge
 import com.example.ui.components.VersionTag
 import com.example.ui.theme.CardHairline
@@ -115,15 +121,54 @@ class TestBenchViewModel(
     initialPrompt: PromptItem,
     private val repository: PromptDataSource,
     private val evalService: GeminiEvalService?,
+    private val sessionScopeHolder: SessionScopeHolder? = null,
 ) : ViewModel() {
 
     val isGuestMode: Boolean get() = repository.isLocalOnly || evalService == null
+    private val activeScope = sessionScopeHolder?.scope ?: viewModelScope
+    private val requestCoalescer = RequestCoalescer()
 
     private val _uiState = MutableStateFlow(TestBenchUiState(prompt = initialPrompt))
     val uiState: StateFlow<TestBenchUiState> = _uiState.asStateFlow()
 
+    // Rotation-safe hoisted in-flight lock paired with RequestCoalescer idempotency token.
+    private val _isRunning = MutableStateFlow(false)
+    val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _missingPromptMessage = MutableStateFlow<String?>(null)
+    val missingPromptMessage: StateFlow<String?> = _missingPromptMessage.asStateFlow()
+
+    private var lastWasOfflineError = false
+
+    init {
+        if (initialPrompt.id.isNotBlank()) {
+            activeScope.launch {
+                val existsResult = repository.documentExists(initialPrompt.id)
+                if (existsResult.getOrNull() == false) {
+                    _missingPromptMessage.value = "This prompt was deleted"
+                }
+            }
+        }
+    }
+
+    fun consumeMissingPromptMessage() {
+        _missingPromptMessage.value = null
+    }
+
     fun onTestInputChange(value: String) {
         _uiState.update { it.copy(testInput = value) }
+    }
+
+    fun onConnectivityChanged(isOnline: Boolean, onMessage: (String) -> Unit) {
+        if (isOnline && lastWasOfflineError) {
+            lastWasOfflineError = false
+            // Auto-clear offline error and retry once when connectivity is restored.
+            if (_uiState.value.runState is EvalRunState.Error &&
+                (_uiState.value.runState as EvalRunState.Error).category == EvalErrorCategory.OFFLINE
+            ) {
+                runPrompt(onMessage = onMessage)
+            }
+        }
     }
 
     fun runPrompt(onMessage: (String) -> Unit) {
@@ -132,18 +177,21 @@ class TestBenchViewModel(
             onMessage("Sign in with Google to run live Gemini evaluations.")
             return
         }
+        val token = requestCoalescer.tryAcquire() ?: return
         val current = _uiState.value
-        if (current.runState is EvalRunState.Loading || current.runState is EvalRunState.Streaming) {
-            return
-        }
 
+        _isRunning.value = true
+        lastWasOfflineError = false
         _uiState.update { it.copy(runState = EvalRunState.Loading) }
-        viewModelScope.launch {
+
+        activeScope.launch {
             try {
                 val completion = service.runEvaluation(
                     promptText = current.prompt.promptText,
                     testInput = current.testInput,
+                    sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
                     onChunk = { accumulated, elapsedMs ->
+                        if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@runEvaluation
                         _uiState.update {
                             it.copy(
                                 runState = EvalRunState.Streaming(accumulated, elapsedMs),
@@ -153,9 +201,12 @@ class TestBenchViewModel(
                         }
                     },
                     onFallback = { fallbackModel ->
-                        onMessage("Primary model busy — switching to $fallbackModel.")
+                        if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
+                            onMessage("Primary model busy — switching to $fallbackModel.")
+                        }
                     },
                 )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
                 _uiState.update {
                     it.copy(
                         runState = EvalRunState.Success(
@@ -172,21 +223,46 @@ class TestBenchViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GeminiEvalException) {
-                // Preserve any previously saved or rendered output when a run fails.
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                lastWasOfflineError = e.category == EvalErrorCategory.OFFLINE
+                // Preserve any previously saved or rendered output when a run fails or times out.
                 _uiState.update {
-                    it.copy(runState = EvalRunState.Error(e.message, isOffline = e.isOffline))
+                    it.copy(
+                        runState = EvalRunState.Error(
+                            message = e.message,
+                            isOffline = e.isOffline,
+                            category = e.category,
+                            canRetry = e.canRetry,
+                            requiresReauth = e.requiresReauth,
+                        ),
+                    )
                 }
-                onMessage(e.message)
-            } catch (e: Exception) {
+                if (e.category != EvalErrorCategory.OFFLINE) {
+                    onMessage(e.message)
+                }
+            } catch (_: Exception) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
                 val msg = "Evaluation failed. Please check connectivity and try again."
-                _uiState.update { it.copy(runState = EvalRunState.Error(msg)) }
+                _uiState.update {
+                    it.copy(
+                        runState = EvalRunState.Error(
+                            message = msg,
+                            category = EvalErrorCategory.UNKNOWN,
+                            canRetry = true,
+                        ),
+                    )
+                }
                 onMessage(msg)
+            } finally {
+                requestCoalescer.release(token)
+                _isRunning.value = false
             }
         }
     }
 
     /**
-     * Separate atomic snapshot update: writes ONLY `lastOutput`, `lastLatencyMs`, and `updatedAt`.
+     * Separate atomic transactional snapshot update: writes ONLY `lastOutput`, `lastLatencyMs`,
+     * and `updatedAt` (via serverTimestamp). Aborts cleanly if document was deleted mid-flight.
      */
     fun saveSnapshot(
         onSuccess: (String) -> Unit,
@@ -198,12 +274,13 @@ class TestBenchViewModel(
         if (current.isSavingSnapshot || output.isNullOrBlank() || latency == null) return
 
         _uiState.update { it.copy(isSavingSnapshot = true) }
-        viewModelScope.launch {
+        activeScope.launch {
             val result = repository.saveSnapshot(
                 promptId = current.prompt.id,
                 output = output,
                 latencyMs = latency,
             )
+            if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
             _uiState.update { state ->
                 if (result.isSuccess) {
                     state.copy(
@@ -227,13 +304,17 @@ class TestBenchViewModel(
                     },
                 )
             }.onFailure { err ->
-                onError(
-                    if (repository.isLocalOnly) {
-                        "Failed to save local snapshot."
-                    } else {
-                        friendlyFirestoreMessage(err, "Failed to save snapshot.")
-                    },
-                )
+                if (err is PromptNotFoundException) {
+                    _missingPromptMessage.value = "This prompt no longer exists"
+                } else {
+                    onError(
+                        if (repository.isLocalOnly) {
+                            "Failed to save local snapshot."
+                        } else {
+                            friendlyFirestoreMessage(err, "Failed to save snapshot.")
+                        },
+                    )
+                }
             }
         }
     }
@@ -244,17 +325,35 @@ class TestBenchViewModel(
 fun TestBenchScreen(
     viewModel: TestBenchViewModel,
     isGuestMode: Boolean,
+    isOnline: Boolean = true,
     isUpgradeBusy: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onNavigateBack: () -> Unit,
     onSignInToRunClick: () -> Unit,
+    onPromptDeleted: (String) -> Unit = { onNavigateBack() },
+    onReauthRequired: () -> Unit = onSignInToRunClick,
     onShowMessage: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val isRunning by viewModel.isRunning.collectAsStateWithLifecycle()
+    val missingPromptMessage by viewModel.missingPromptMessage.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     var previewExpanded by remember { mutableStateOf(true) }
 
-    val isRunning = state.runState is EvalRunState.Loading || state.runState is EvalRunState.Streaming
+    LaunchedEffect(missingPromptMessage) {
+        val msg = missingPromptMessage
+        if (msg != null) {
+            viewModel.consumeMissingPromptMessage()
+            onPromptDeleted(msg)
+        }
+    }
+
+    LaunchedEffect(isOnline) {
+        if (!isGuestMode) {
+            viewModel.onConnectivityChanged(isOnline = isOnline, onMessage = onShowMessage)
+        }
+    }
+
     val hasTelemetry = state.displayedLatencyMs != null || !state.displayedOutput.isNullOrBlank()
     val canSaveSnapshot = state.hasUnsavedSnapshot &&
         !state.displayedOutput.isNullOrBlank() &&
@@ -324,7 +423,16 @@ fun TestBenchScreen(
                     }
                     CategoryBadge(
                         category = state.prompt.resolvedCategory(),
+                        isUncategorized = state.prompt.isUncategorized,
                         modifier = Modifier.padding(end = 8.dp),
+                    )
+                }
+
+                if (!isOnline && !isGuestMode) {
+                    OfflineStatusBanner(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
                     )
                 }
 
@@ -545,7 +653,7 @@ fun TestBenchScreen(
                         }
                     }
 
-                    // Error Banner (preserves prior output on screen)
+                    // 3-Way Error Banner (preserves prior output on screen; never retries 401/403)
                     val errState = state.runState as? EvalRunState.Error
                     AnimatedVisibility(visible = errState != null) {
                         errState?.let { err ->
@@ -553,27 +661,61 @@ fun TestBenchScreen(
                                 shape = RoundedCornerShape(18.dp),
                                 color = MaterialTheme.colorScheme.errorContainer,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.25f)),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().testTag("test_bench_error_banner"),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier.padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    if (err.isOffline) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.WifiOff,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(20.dp),
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (err.isOffline) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.WifiOff,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = err.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.weight(1f),
                                         )
                                     }
-                                    Text(
-                                        text = err.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                    if (err.requiresReauth) {
+                                        Button(
+                                            onClick = onReauthRequired,
+                                            shape = CircleShape,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = InkPrimary,
+                                                contentColor = Color.White,
+                                            ),
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("error_reauth_button"),
+                                        ) {
+                                            Text("Sign in again")
+                                        }
+                                    } else if (err.canRetry && !err.isOffline) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.runPrompt(onMessage = onShowMessage) },
+                                            enabled = !isRunning,
+                                            shape = CircleShape,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("error_retry_button"),
+                                        ) {
+                                            Text(
+                                                text = "Retry",
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -7,6 +7,7 @@ import com.example.data.local.GuestPromptDatabase
 import com.example.data.local.GuestPromptEntity
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptItem
+import com.example.data.model.PromptNotFoundException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -240,7 +241,7 @@ class GuestPromptRepository(
                 updatedAtMillis = clock(),
             )
             if (updated == 0) {
-                Result.failure(IllegalStateException("Local prompt no longer exists."))
+                Result.failure(PromptNotFoundException("This prompt no longer exists"))
             } else {
                 Result.success(Unit)
             }
@@ -268,7 +269,7 @@ class GuestPromptRepository(
                 updatedAtMillis = clock(),
             )
             if (updated == 0) {
-                Result.failure(IllegalStateException("Local prompt no longer exists."))
+                Result.failure(PromptNotFoundException("This prompt no longer exists"))
             } else {
                 Result.success(Unit)
             }
@@ -284,6 +285,17 @@ class GuestPromptRepository(
             require(promptId.isNotBlank()) { "Prompt ID is missing." }
             dao.deleteById(promptId)
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun documentExists(promptId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            if (promptId.isBlank()) return@withContext Result.success(false)
+            Result.success(dao.exists(promptId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

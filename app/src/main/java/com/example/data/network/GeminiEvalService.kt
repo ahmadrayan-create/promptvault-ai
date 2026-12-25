@@ -1,11 +1,11 @@
 package com.example.data.network
 
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.util.Log
+import com.example.BuildConfig
 import com.example.data.model.EvalCompletion
+import com.example.data.model.EvalErrorCategory
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -18,16 +18,23 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.UnknownHostException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "GeminiEvalService"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+const val PRIMARY_TIMEOUT_MS = 25_000L
+const val HARD_CEILING_TIMEOUT_MS = 30_000L
+private const val TRANSIENT_BACKOFF_MS = 600L
+
+const val TIMEOUT_ERROR_MESSAGE = "Request timed out — model may be under load"
+const val OFFLINE_ERROR_MESSAGE = "You're offline"
 
 private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -46,12 +53,58 @@ private val TRANSIENT_PHRASES = listOf(
 class GeminiEvalException(
     override val message: String,
     val isOffline: Boolean = false,
+    val category: EvalErrorCategory = if (isOffline) EvalErrorCategory.OFFLINE else EvalErrorCategory.UNKNOWN,
+    val canRetry: Boolean = false,
+    val requiresReauth: Boolean = false,
 ) : Exception(message)
 
 /**
- * Pure, testable failover and error-mapping policy for GeminiEvalService.
+ * Debug-only fault injection options for validating automatic primary -> fallback failover.
+ * Always ignored in release builds (`BuildConfig.DEBUG == false`).
+ */
+enum class SimulatedPrimaryFault {
+    NONE,
+    HTTP_429,
+    HTTP_503,
+}
+
+class SimulatedTransientFaultException(
+    override val message: String,
+) : Exception(message)
+
+/**
+ * Per-request idempotency guard ensuring rapid duplicate taps (e.g., 10x taps) and
+ * rotation re-dispatches execute at most one in-flight evaluation request.
+ */
+class RequestCoalescer {
+    private val activeToken = AtomicReference<String?>(null)
+
+    fun tryAcquire(token: String = UUID.randomUUID().toString()): String? =
+        if (activeToken.compareAndSet(null, token)) token else null
+
+    fun release(token: String) {
+        activeToken.compareAndSet(token, null)
+    }
+
+    fun isInFlight(): Boolean = activeToken.get() != null
+}
+
+/**
+ * Pure, testable failover, timeout, and 3-way error classification policy for GeminiEvalService.
  */
 object GeminiFailoverPolicy {
+    fun resolveSimulatedFault(
+        fault: SimulatedPrimaryFault,
+        isDebugBuild: Boolean,
+    ): Exception? {
+        if (!isDebugBuild) return null
+        return when (fault) {
+            SimulatedPrimaryFault.NONE -> null
+            SimulatedPrimaryFault.HTTP_429 -> SimulatedTransientFaultException("HTTP 429 Too Many Requests (simulated debug fault)")
+            SimulatedPrimaryFault.HTTP_503 -> SimulatedTransientFaultException("HTTP 503 Service Unavailable (simulated debug fault)")
+        }
+    }
+
     fun buildPayload(promptText: String, testInput: String): String {
         val trimmedPrompt = promptText.trim()
         require(trimmedPrompt.isNotEmpty()) { "Prompt body cannot be empty." }
@@ -77,48 +130,95 @@ object GeminiFailoverPolicy {
 
     fun isTransientFailure(e: Exception): Boolean = when (e) {
         is RequestTimeoutException, is QuotaExceededException -> true
+        is SimulatedTransientFaultException -> isTransientMessage(e.message)
         is ServerException -> isTransientMessage(e.message)
         else -> false
     }
 
     fun validateOutput(rawText: String?): String {
         if (rawText.isNullOrBlank()) {
-            throw GeminiEvalException("Model returned an empty response. Try refining your prompt.")
+            throw GeminiEvalException(
+                message = "Model returned an empty response. Try refining your prompt.",
+                category = EvalErrorCategory.UNKNOWN,
+                canRetry = true,
+            )
         }
         return rawText
     }
 
     fun mapToUserError(e: Exception): GeminiEvalException {
+        if (e is TimeoutCancellationException || e is RequestTimeoutException) {
+            return GeminiEvalException(
+                message = TIMEOUT_ERROR_MESSAGE,
+                isOffline = false,
+                category = EvalErrorCategory.TIMEOUT,
+                canRetry = true,
+            )
+        }
+
         val raw = e.message.orEmpty().lowercase()
         return when {
             e is UnknownHostException || e is IOException || "unable to resolve host" in raw || "network" in raw ->
-                GeminiEvalException("Network error while reaching Gemini. Check connectivity and try again.", isOffline = true)
+                GeminiEvalException(
+                    message = OFFLINE_ERROR_MESSAGE,
+                    isOffline = true,
+                    category = EvalErrorCategory.OFFLINE,
+                    canRetry = true,
+                )
+
+            "app check" in raw || "403" in raw || "401" in raw || "unauthorized" in raw || "permission denied" in raw ->
+                GeminiEvalException(
+                    message = "Session or App Check verification failed (401/403). Please sign in again.",
+                    isOffline = false,
+                    category = EvalErrorCategory.AUTH_OR_APP_CHECK,
+                    canRetry = false,
+                    requiresReauth = true,
+                )
 
             e is QuotaExceededException || "429" in raw || "quota" in raw || "rate limit" in raw ->
-                GeminiEvalException("Rate limit reached (429). Wait a moment and try again.")
-
-            "app check" in raw || "403" in raw || "401" in raw || "permission denied" in raw ->
-                GeminiEvalException("Access denied (401/403). Verify Firebase App Check and sign-in status.")
+                GeminiEvalException(
+                    message = "Rate limit reached (429). Wait a moment and tap Retry.",
+                    isOffline = false,
+                    category = EvalErrorCategory.TRANSIENT_QUOTA_OR_SERVER,
+                    canRetry = true,
+                )
 
             "400" in raw || "invalid argument" in raw ->
-                GeminiEvalException("Request rejected (400). Check prompt wording and try again.")
+                GeminiEvalException(
+                    message = "Request rejected (400). Check prompt wording and try again.",
+                    isOffline = false,
+                    category = EvalErrorCategory.BAD_REQUEST,
+                    canRetry = false,
+                )
 
             "500" in raw || "502" in raw || "503" in raw || "504" in raw || "unavailable" in raw || "overloaded" in raw ->
-                GeminiEvalException("Gemini service is temporarily busy (5xx). Please retry shortly.")
+                GeminiEvalException(
+                    message = "Gemini service is temporarily busy (5xx). Tap Retry shortly.",
+                    isOffline = false,
+                    category = EvalErrorCategory.TRANSIENT_QUOTA_OR_SERVER,
+                    canRetry = true,
+                )
 
             else ->
-                GeminiEvalException("Evaluation failed. Please check connectivity and try again.")
+                GeminiEvalException(
+                    message = "Evaluation failed. Please check connectivity and try again.",
+                    isOffline = false,
+                    category = EvalErrorCategory.UNKNOWN,
+                    canRetry = true,
+                )
         }
     }
 }
 
 /**
  * Evaluates prompts through Firebase AI Logic (zero API keys, App Check attested).
- * Uses gemini-4-hydrogen (ThinkingLevel.LOW) with automatic failover to
- * gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) on transient availability errors.
+ * Uses gemini-4-hydrogen (ThinkingLevel.LOW, 25s primary timeout) with bounded failover
+ * to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) inside a 30s hard ceiling.
+ * Zero silent retries and zero failover on 401/403 auth/App Check errors.
  */
 class GeminiEvalService(
     private val context: Context? = null,
+    var debugSimulatedPrimaryFault: SimulatedPrimaryFault = SimulatedPrimaryFault.NONE,
 ) {
     private val primaryModel by lazy {
         createModel(PRIMARY_MODEL, ThinkingLevel.LOW)
@@ -140,15 +240,13 @@ class GeminiEvalService(
 
     private fun hasNetworkConnection(): Boolean {
         val appContext = context?.applicationContext ?: return true
-        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return true
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return ConnectivityMonitor.isCurrentlyOnline(appContext)
     }
 
     suspend fun runEvaluation(
         promptText: String,
         testInput: String,
+        sessionGuard: () -> Boolean = { true },
         onChunk: (accumulatedText: String, elapsedMs: Int) -> Unit,
         onFallback: (fallbackModelName: String) -> Unit = {},
     ): EvalCompletion {
@@ -156,27 +254,63 @@ class GeminiEvalService(
 
         if (!hasNetworkConnection()) {
             throw GeminiEvalException(
-                message = "You appear to be offline. Reconnect to run a live evaluation.",
+                message = OFFLINE_ERROR_MESSAGE,
                 isOffline = true,
+                category = EvalErrorCategory.OFFLINE,
+                canRetry = true,
             )
         }
 
         val overallStartMs = SystemClock.elapsedRealtime()
 
         return try {
-            val (text, modelName) = runWithFallback(
-                primaryBlock = { streamModel(primaryModel, PRIMARY_MODEL, combinedPayload, overallStartMs, onChunk) },
-                fallbackBlock = { streamModel(fallbackModel, FALLBACK_MODEL, combinedPayload, overallStartMs, onChunk) },
-                onFallback = { onFallback(FALLBACK_MODEL) },
-            )
+            val (text, modelName) = withTimeout(HARD_CEILING_TIMEOUT_MS) {
+                runWithFallback(
+                    startMs = overallStartMs,
+                    primaryBlock = {
+                        val simulatedFault = GeminiFailoverPolicy.resolveSimulatedFault(
+                            fault = debugSimulatedPrimaryFault,
+                            isDebugBuild = BuildConfig.DEBUG,
+                        )
+                        if (simulatedFault != null) {
+                            Log.w(TAG, "Injecting debug-only simulated primary fault: $debugSimulatedPrimaryFault")
+                            throw simulatedFault
+                        }
+                        streamModel(
+                            model = primaryModel,
+                            modelName = PRIMARY_MODEL,
+                            payload = combinedPayload,
+                            startMs = overallStartMs,
+                            sessionGuard = sessionGuard,
+                            onChunk = onChunk,
+                        )
+                    },
+                    fallbackBlock = {
+                        streamModel(
+                            model = fallbackModel,
+                            modelName = FALLBACK_MODEL,
+                            payload = combinedPayload,
+                            startMs = overallStartMs,
+                            sessionGuard = sessionGuard,
+                            onChunk = onChunk,
+                        )
+                    },
+                    onFallback = {
+                        if (sessionGuard()) onFallback(FALLBACK_MODEL)
+                    },
+                )
+            }
+            if (!sessionGuard()) {
+                throw CancellationException("Session switched before response completed.")
+            }
             val totalLatency = (SystemClock.elapsedRealtime() - overallStartMs).toInt().coerceAtLeast(1)
             val validated = GeminiFailoverPolicy.validateOutput(text)
             EvalCompletion(text = validated, latencyMs = totalLatency, modelUsed = modelName)
         } catch (e: GeminiEvalException) {
             throw e
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Gemini evaluation timed out after fallback", e)
-            throw GeminiEvalException("Request timed out after retrying. Please try again.")
+            Log.e(TAG, "Gemini evaluation hit timeout ceiling", e)
+            throw GeminiFailoverPolicy.mapToUserError(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -190,10 +324,15 @@ class GeminiEvalService(
         modelName: String,
         payload: String,
         startMs: Long,
+        sessionGuard: () -> Boolean,
         onChunk: (String, Int) -> Unit,
     ): Pair<String, String> {
         val buffer = StringBuilder()
         model.generateContentStream(payload).collect { chunk ->
+            currentCoroutineContext().ensureActive()
+            if (!sessionGuard()) {
+                throw CancellationException("Session switched mid-stream.")
+            }
             val delta = chunk.text
             if (!delta.isNullOrEmpty()) {
                 buffer.append(delta)
@@ -205,6 +344,7 @@ class GeminiEvalService(
     }
 
     private suspend fun <T> runWithFallback(
+        startMs: Long,
         primaryBlock: suspend () -> T,
         fallbackBlock: suspend () -> T,
         onFallback: () -> Unit,
@@ -213,16 +353,28 @@ class GeminiEvalService(
             return withTimeout(PRIMARY_TIMEOUT_MS) { primaryBlock() }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; switching to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; checking remaining budget", e)
+            val remaining = HARD_CEILING_TIMEOUT_MS - (SystemClock.elapsedRealtime() - startMs)
+            if (remaining <= 1_000L) throw e
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // Never retry silently or fail over on 400/401/403 or App Check errors.
             if (!GeminiFailoverPolicy.isTransientFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; switching to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary model hit transient error; backing off ${TRANSIENT_BACKOFF_MS}ms before fallback", e)
+            delay(TRANSIENT_BACKOFF_MS)
+        }
+        val remaining = HARD_CEILING_TIMEOUT_MS - (SystemClock.elapsedRealtime() - startMs)
+        if (remaining <= 500L) {
+            throw GeminiEvalException(
+                message = TIMEOUT_ERROR_MESSAGE,
+                category = EvalErrorCategory.TIMEOUT,
+                canRetry = true,
+            )
         }
         onFallback()
-        return withTimeout(FALLBACK_TIMEOUT_MS) { fallbackBlock() }
+        return withTimeout(remaining) { fallbackBlock() }
     }
 }

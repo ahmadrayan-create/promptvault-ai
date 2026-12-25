@@ -50,4 +50,6 @@ interface PromptDataSource {
     ): Result<Unit>
 
     suspend fun deletePrompt(promptId: String): Result<Unit>
+
+    suspend fun documentExists(promptId: String): Result<Boolean>
 }

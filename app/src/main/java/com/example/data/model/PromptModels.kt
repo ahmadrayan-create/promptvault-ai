@@ -14,10 +14,12 @@ enum class PromptCategory(val label: String) {
     Marketing("Marketing");
 
     companion object {
-        fun fromRaw(raw: String?): PromptCategory {
-            if (raw.isNullOrBlank()) return Coding
-            return entries.firstOrNull { it.label.equals(raw.trim(), ignoreCase = true) } ?: Coding
+        fun fromRawExact(raw: String?): PromptCategory? {
+            if (raw.isNullOrBlank()) return null
+            return entries.firstOrNull { it.label.equals(raw.trim(), ignoreCase = true) }
         }
+
+        fun fromRaw(raw: String?): PromptCategory = fromRawExact(raw) ?: Coding
     }
 }
 
@@ -25,14 +27,37 @@ enum class LibraryFilter(val label: String) {
     All("All"),
     Coding("Coding"),
     System("System"),
-    Marketing("Marketing");
+    Marketing("Marketing"),
+    Uncategorized("Uncategorized");
 
     fun matches(category: PromptCategory): Boolean = when (this) {
         All -> true
         Coding -> category == PromptCategory.Coding
         System -> category == PromptCategory.System
         Marketing -> category == PromptCategory.Marketing
+        Uncategorized -> false
     }
+
+    fun matches(item: PromptItem): Boolean = when (this) {
+        All -> true
+        Coding -> !item.isUncategorized && item.resolvedCategory() == PromptCategory.Coding
+        System -> !item.isUncategorized && item.resolvedCategory() == PromptCategory.System
+        Marketing -> !item.isUncategorized && item.resolvedCategory() == PromptCategory.Marketing
+        Uncategorized -> item.isUncategorized
+    }
+}
+
+class PromptNotFoundException(
+    override val message: String = "This prompt no longer exists",
+) : Exception(message)
+
+enum class EvalErrorCategory {
+    OFFLINE,
+    AUTH_OR_APP_CHECK,
+    TRANSIENT_QUOTA_OR_SERVER,
+    TIMEOUT,
+    BAD_REQUEST,
+    UNKNOWN,
 }
 
 @Keep
@@ -48,8 +73,15 @@ data class PromptItem(
     val lastOutput: String? = null,
     val lastLatencyMs: Int? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
+    val originalCategory: String? = null,
 ) {
+    val isUncategorized: Boolean
+        get() = !originalCategory.isNullOrBlank() && PromptCategory.fromRawExact(originalCategory) == null
+
     fun resolvedCategory(): PromptCategory = PromptCategory.fromRaw(category)
+
+    fun displayCategoryLabel(): String =
+        if (isUncategorized) LibraryFilter.Uncategorized.label else resolvedCategory().label
 
     fun safeRating(): Double = clampRatingToHalfStep(rating)
 
@@ -105,6 +137,8 @@ object PromptFormValidator {
 
 /**
  * Pure map-to-domain deserialization tolerant to missing, null, or type-drifted optional fields.
+ * Preserves out-of-enum category values in [PromptItem.originalCategory] so they route to the
+ * visible "Uncategorized" bucket instead of being hidden.
  */
 fun mapRawPromptFields(
     id: String,
@@ -112,7 +146,8 @@ fun mapRawPromptFields(
     updatedAt: Timestamp? = null,
 ): PromptItem {
     val rawTitle = (fields["title"] as? String)?.trim().orEmpty()
-    val rawCategory = PromptCategory.fromRaw(fields["category"] as? String).label
+    val rawCategoryStr = (fields["category"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    val rawCategory = PromptCategory.fromRaw(rawCategoryStr).label
     val rawPrompt = (fields["promptText"] as? String)?.trim().orEmpty()
     val rawVersion = (fields["versionNotes"] as? String)?.trim().orEmpty()
     val rawRating = when (val value = fields["rating"]) {
@@ -134,6 +169,7 @@ fun mapRawPromptFields(
         lastOutput = rawOutput,
         lastLatencyMs = rawLatency,
         updatedAt = updatedAt,
+        originalCategory = rawCategoryStr,
     )
 }
 
@@ -157,7 +193,13 @@ sealed interface EvalRunState {
     data object Loading : EvalRunState
     data class Streaming(val text: String, val elapsedMs: Int) : EvalRunState
     data class Success(val text: String, val latencyMs: Int, val modelUsed: String) : EvalRunState
-    data class Error(val message: String, val isOffline: Boolean = false) : EvalRunState
+    data class Error(
+        val message: String,
+        val isOffline: Boolean = false,
+        val category: EvalErrorCategory = if (isOffline) EvalErrorCategory.OFFLINE else EvalErrorCategory.UNKNOWN,
+        val canRetry: Boolean = false,
+        val requiresReauth: Boolean = false,
+    ) : EvalRunState
 }
 
 data class EvalCompletion(

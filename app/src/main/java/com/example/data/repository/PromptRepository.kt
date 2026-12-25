@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptItem
+import com.example.data.model.PromptNotFoundException
 import com.example.data.model.toPromptItemSafe
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -20,6 +21,108 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 private const val PROMPTS_COLLECTION = "prompts"
+
+/**
+ * Pure payload builders guaranteeing:
+ * - `updatedAt` uses `FieldValue.serverTimestamp()` exclusively (never client wall clock).
+ * - Edit Prompt payloads NEVER touch `lastOutput`, `lastLatencyMs`, or `userId`.
+ * - Save Snapshot payloads touch ONLY `lastOutput`, `lastLatencyMs`, and `updatedAt`.
+ */
+object PromptPayloadBuilder {
+    fun buildCreateMap(
+        userId: String,
+        title: String,
+        category: PromptCategory,
+        promptText: String,
+        versionNotes: String,
+        rating: Double,
+    ): Map<String, Any> = mapOf(
+        "userId" to userId,
+        "title" to title.trim(),
+        "category" to category.label,
+        "promptText" to promptText.trim(),
+        "versionNotes" to versionNotes.trim().take(PromptItem.MAX_VERSION_NOTES_LEN),
+        "rating" to PromptItem.clampRatingToHalfStep(rating),
+        "updatedAt" to FieldValue.serverTimestamp(),
+    )
+
+    fun buildEditUpdateMap(
+        title: String,
+        category: PromptCategory,
+        promptText: String,
+        versionNotes: String,
+        rating: Double,
+    ): Map<String, Any> = mapOf(
+        "title" to title.trim(),
+        "category" to category.label,
+        "promptText" to promptText.trim(),
+        "versionNotes" to versionNotes.trim().take(PromptItem.MAX_VERSION_NOTES_LEN),
+        "rating" to PromptItem.clampRatingToHalfStep(rating),
+        "updatedAt" to FieldValue.serverTimestamp(),
+    )
+
+    fun buildSnapshotUpdateMap(
+        output: String,
+        latencyMs: Int,
+    ): Map<String, Any> = mapOf(
+        "lastOutput" to output.take(PromptItem.MAX_OUTPUT_LEN),
+        "lastLatencyMs" to latencyMs.coerceIn(0, PromptItem.MAX_LATENCY_MS),
+        "updatedAt" to FieldValue.serverTimestamp(),
+    )
+
+    /**
+     * Pure transactional delete-race and ownership guard shared by production and JVM unit tests.
+     * Aborts before invoking [applyUpdate] if the target document was deleted mid-flight.
+     */
+    fun applySnapshotWithExistenceGuard(
+        exists: Boolean,
+        existingOwnerId: String?,
+        expectedUid: String,
+        output: String,
+        latencyMs: Int,
+        applyUpdate: (Map<String, Any>) -> Unit,
+    ) {
+        if (!exists) {
+            throw PromptNotFoundException("This prompt no longer exists")
+        }
+        if (existingOwnerId != null && existingOwnerId != expectedUid) {
+            throw SecurityException("Permission denied. Prompt belongs to another account.")
+        }
+        applyUpdate(buildSnapshotUpdateMap(output = output, latencyMs = latencyMs))
+    }
+
+    /**
+     * Pure transactional guard for Edit Prompt updates so deleted docs never get recreated
+     * and edits never touch snapshot fields.
+     */
+    fun applyEditWithExistenceGuard(
+        exists: Boolean,
+        existingOwnerId: String?,
+        expectedUid: String,
+        title: String,
+        category: PromptCategory,
+        promptText: String,
+        versionNotes: String,
+        rating: Double,
+        applyUpdate: (Map<String, Any>) -> Unit,
+    ) {
+        if (!exists) {
+            throw PromptNotFoundException("This prompt no longer exists")
+        }
+        if (existingOwnerId != null && existingOwnerId != expectedUid) {
+            throw SecurityException("Permission denied. Prompt belongs to another account.")
+        }
+        applyUpdate(
+            buildEditUpdateMap(
+                title = title,
+                category = category,
+                promptText = promptText,
+                versionNotes = versionNotes,
+                rating = rating,
+            ),
+        )
+    }
+}
 
 /**
  * Firestore repository bound strictly to the provisioned named database
@@ -83,8 +186,6 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
             val uid = requireUserId()
             val cleanTitle = title.trim()
             val cleanPrompt = promptText.trim()
-            val cleanNotes = versionNotes.trim().take(PromptItem.MAX_VERSION_NOTES_LEN)
-            val safeRating = PromptItem.clampRatingToHalfStep(rating)
 
             require(cleanTitle.length in PromptItem.MIN_TITLE_LEN..PromptItem.MAX_TITLE_LEN) {
                 "Title must be between ${PromptItem.MIN_TITLE_LEN} and ${PromptItem.MAX_TITLE_LEN} characters."
@@ -96,15 +197,14 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
             val docRef = db.collection(PROMPTS_COLLECTION).document()
             docPath = docRef.path
             // Never write `@DocumentId` field `id`; omit null optional snapshot fields.
-            val payload = mapOf<String, Any?>(
-                "userId" to uid,
-                "title" to cleanTitle,
-                "category" to category.label,
-                "promptText" to cleanPrompt,
-                "versionNotes" to cleanNotes,
-                "rating" to safeRating,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            ).filterValues { it != null }
+            val payload = PromptPayloadBuilder.buildCreateMap(
+                userId = uid,
+                title = cleanTitle,
+                category = category,
+                promptText = cleanPrompt,
+                versionNotes = versionNotes,
+                rating = rating,
+            )
 
             docRef.set(payload).await()
             Result.success(docRef.id)
@@ -117,7 +217,8 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
     }
 
     /**
-     * Edit Prompt path: mutates ONLY wording/metadata fields.
+     * Edit Prompt path (transactional `.update()`): checks document existence and ownership,
+     * then mutates ONLY wording/metadata fields + `FieldValue.serverTimestamp()`.
      * Never overwrites `lastOutput`, `lastLatencyMs`, or `userId`.
      */
     override suspend fun updatePrompt(
@@ -130,13 +231,11 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
     ): Result<Unit> {
         var docPath = "$PROMPTS_COLLECTION/$promptId"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             require(promptId.isNotBlank()) { "Prompt ID is missing." }
 
             val cleanTitle = title.trim()
             val cleanPrompt = promptText.trim()
-            val cleanNotes = versionNotes.trim().take(PromptItem.MAX_VERSION_NOTES_LEN)
-            val safeRating = PromptItem.clampRatingToHalfStep(rating)
 
             require(cleanTitle.length in PromptItem.MIN_TITLE_LEN..PromptItem.MAX_TITLE_LEN) {
                 "Title must be between ${PromptItem.MIN_TITLE_LEN} and ${PromptItem.MAX_TITLE_LEN} characters."
@@ -147,18 +246,25 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
 
             val docRef = db.collection(PROMPTS_COLLECTION).document(promptId)
             docPath = docRef.path
-            val payload = mapOf<String, Any>(
-                "title" to cleanTitle,
-                "category" to category.label,
-                "promptText" to cleanPrompt,
-                "versionNotes" to cleanNotes,
-                "rating" to safeRating,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            docRef.update(payload).await()
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(docRef)
+                PromptPayloadBuilder.applyEditWithExistenceGuard(
+                    exists = snapshot.exists(),
+                    existingOwnerId = snapshot.getString("userId"),
+                    expectedUid = uid,
+                    title = cleanTitle,
+                    category = category,
+                    promptText = cleanPrompt,
+                    versionNotes = versionNotes,
+                    rating = rating,
+                    applyUpdate = { payload -> transaction.update(docRef, payload) },
+                )
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: PromptNotFoundException) {
+            Result.failure(e)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
@@ -166,8 +272,10 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
     }
 
     /**
-     * Save Snapshot path (atomic partial update): mutates ONLY `lastOutput`, `lastLatencyMs`,
-     * and `updatedAt`. Never overwrites prompt wording, category, version notes, or rating.
+     * Save Snapshot path (transactional atomic `.update()` — NEVER `.set()`):
+     * verifies the target document still exists (aborting delete races with
+     * [PromptNotFoundException]), and updates ONLY `lastOutput`, `lastLatencyMs`,
+     * and `updatedAt` via `FieldValue.serverTimestamp()`.
      */
     override suspend fun saveSnapshot(
         promptId: String,
@@ -176,23 +284,27 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
     ): Result<Unit> {
         var docPath = "$PROMPTS_COLLECTION/$promptId"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             require(promptId.isNotBlank()) { "Prompt ID is missing." }
-
-            val safeOutput = output.take(PromptItem.MAX_OUTPUT_LEN)
-            val safeLatency = latencyMs.coerceIn(0, PromptItem.MAX_LATENCY_MS)
 
             val docRef = db.collection(PROMPTS_COLLECTION).document(promptId)
             docPath = docRef.path
-            val payload = mapOf<String, Any>(
-                "lastOutput" to safeOutput,
-                "lastLatencyMs" to safeLatency,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            docRef.update(payload).await()
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(docRef)
+                PromptPayloadBuilder.applySnapshotWithExistenceGuard(
+                    exists = snapshot.exists(),
+                    existingOwnerId = snapshot.getString("userId"),
+                    expectedUid = uid,
+                    output = output,
+                    latencyMs = latencyMs,
+                    applyUpdate = { payload -> transaction.update(docRef, payload) },
+                )
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: PromptNotFoundException) {
+            Result.failure(e)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
@@ -213,6 +325,21 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun documentExists(promptId: String): Result<Boolean> {
+        val docPath = "$PROMPTS_COLLECTION/$promptId"
+        return try {
+            requireUserId()
+            if (promptId.isBlank()) return Result.success(false)
+            val snap = db.collection(PROMPTS_COLLECTION).document(promptId).get().await()
+            Result.success(snap.exists())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
             Result.failure(e)
         }
     }
