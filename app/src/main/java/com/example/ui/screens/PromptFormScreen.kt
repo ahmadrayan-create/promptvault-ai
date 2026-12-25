@@ -3,6 +3,7 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +32,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,6 +91,7 @@ import com.example.ui.components.RatingBadge
 import com.example.ui.components.SynthesisInsightsStrip
 import androidx.compose.runtime.LaunchedEffect
 import com.example.ui.theme.CardHairline
+import com.example.ui.theme.FrostedCardWhite
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoftContainer
 import com.example.ui.theme.InkPrimary
@@ -115,9 +118,15 @@ data class PromptFormUiState(
     val isSaving: Boolean = false,
     val isEnhancing: Boolean = false,
     val availableCritique: List<String> = emptyList(),
+    val originalPromptTextForCritique: String = "",
+    val critiqueIsStale: Boolean = false,
     val latestOutputForEnhance: String? = null,
     val enhancementSourceTitle: String? = null,
     val addressedFindings: List<String> = emptyList(),
+    val enhancementBindToFixture: Boolean = false,
+    val autoParameterizedTerms: List<String> = emptyList(),
+    val droppedVariables: List<String> = emptyList(),
+    val variableRenames: List<String> = emptyList(),
     // Idea-to-Prompt Synthesizer draft state (transient; never alters Firestore schema or manual rating).
     val ideaText: String = "",
     val selectedPersona: SynthesisPersona? = null,
@@ -159,9 +168,14 @@ class PromptFormViewModel(
                 versionNotes = enhancementPrefill.suggestedVersionNotes,
                 rating = enhancementPrefill.sourcePrompt.safeRating(), // Preserve manual rating untouched.
                 availableCritique = enhancementPrefill.originalCritique,
+                originalPromptTextForCritique = enhancementPrefill.revisedPromptText.trim(),
                 latestOutputForEnhance = enhancementPrefill.sourcePrompt.lastOutput,
                 enhancementSourceTitle = enhancementPrefill.sourcePrompt.title,
                 addressedFindings = enhancementPrefill.addressedFindings,
+                enhancementBindToFixture = enhancementPrefill.bindToTestFixture,
+                autoParameterizedTerms = enhancementPrefill.autoParameterizedTerms,
+                droppedVariables = enhancementPrefill.droppedVariables,
+                variableRenames = enhancementPrefill.variableRenames,
                 synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(enhancementPrefill.revisedPromptText),
                 synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(enhancementPrefill.revisedPromptText),
             )
@@ -173,6 +187,7 @@ class PromptFormViewModel(
                 versionNotes = initialPrompt.versionNotes,
                 rating = initialPrompt.safeRating(),
                 availableCritique = initialPrompt.judgeCritique,
+                originalPromptTextForCritique = initialPrompt.promptText.trim(),
                 latestOutputForEnhance = initialPrompt.lastOutput,
                 ideaExpanded = openIdeaDraftExpanded,
                 synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(initialPrompt.promptText),
@@ -212,10 +227,14 @@ class PromptFormViewModel(
 
     fun onPromptTextChange(value: String) {
         val clean = value.take(PromptItem.MAX_PROMPT_LEN)
-        _uiState.update {
-            it.copy(
+        _uiState.update { state ->
+            val wordingChanged = state.availableCritique.isNotEmpty() &&
+                state.originalPromptTextForCritique.isNotEmpty() &&
+                clean.trim() != state.originalPromptTextForCritique
+            state.copy(
                 promptText = clean,
                 promptError = null,
+                critiqueIsStale = wordingChanged,
                 synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(clean),
                 synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(clean),
             )
@@ -273,7 +292,7 @@ class PromptFormViewModel(
             _uiState.update { it.copy(synthesisError = "Enter a rough idea first.") }
             return
         }
-        if (current.isSaving) return
+        if (current.isSaving || current.isEnhancing) return
 
         val service = evalService
         if (repository.isLocalOnly || service == null) {
@@ -371,7 +390,7 @@ class PromptFormViewModel(
         onError: (message: String) -> Unit,
     ) {
         val current = _uiState.value
-        if (current.isSaving) return
+        if (current.isSaving || current.isSynthesizing || current.isEnhancing) return
 
         val validation = PromptFormValidator.validate(current.title, current.promptText)
         if (!validation.isValid) {
@@ -407,6 +426,8 @@ class PromptFormViewModel(
             _uiState.update { it.copy(isSaving = false) }
             result.onSuccess {
                 val msg = when {
+                    current.isNewEnhancedVersion && repository.isLocalOnly -> "New local enhanced version saved."
+                    current.isNewEnhancedVersion -> "New enhanced version saved to vault."
                     current.isEditMode && repository.isLocalOnly -> "Local prompt updated."
                     current.isEditMode -> "Prompt updated."
                     repository.isLocalOnly -> "Saved locally in Guest Mode."
@@ -443,7 +464,11 @@ class PromptFormViewModel(
             return
         }
         val current = _uiState.value
-        if (current.availableCritique.isEmpty() || current.isSaving) {
+        if (current.critiqueIsStale) {
+            onMessage("Prompt wording changed — save and re-evaluate in Test Bench for fresh critique.")
+            return
+        }
+        if (current.availableCritique.isEmpty() || current.isSaving || current.isSynthesizing) {
             onMessage("Run AI Judge in Test Bench first to gather critique findings.")
             return
         }
@@ -456,6 +481,8 @@ class PromptFormViewModel(
                     promptText = current.promptText,
                     latestOutput = current.latestOutputForEnhance,
                     judgeCritique = current.availableCritique,
+                    testInput = "",
+                    bindToTestFixture = false,
                     sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
                     onFallback = { fallbackModel ->
                         if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
@@ -472,6 +499,15 @@ class PromptFormViewModel(
                         versionNotes = draft.suggestedVersionNotes,
                         enhancementSourceTitle = state.enhancementSourceTitle ?: state.title,
                         addressedFindings = draft.addressedFindings,
+                        enhancementBindToFixture = draft.bindToTestFixture,
+                        autoParameterizedTerms = draft.autoParameterizedTerms,
+                        droppedVariables = draft.droppedVariables,
+                        variableRenames = draft.variableRenames,
+                        originalPromptTextForCritique = draft.revisedPromptText.trim(),
+                        critiqueIsStale = false,
+                        // Recompute live placeholder chips & completeness hints for revised body.
+                        synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(draft.revisedPromptText),
+                        synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(draft.revisedPromptText),
                         titleError = null,
                         promptError = null,
                     )
@@ -482,7 +518,7 @@ class PromptFormViewModel(
             } catch (e: GeminiEvalException) {
                 if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
                 if (e.requiresReauth) onReauthRequired()
-                onMessage(e.message)
+                if (e.category != EvalErrorCategory.OFFLINE) onMessage(e.message)
             } catch (_: Exception) {
                 if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
                 onMessage("Could not enhance prompt from critique. Please try again.")
@@ -530,19 +566,81 @@ fun PromptFormScreen(
         Scaffold(
             containerColor = Color.Transparent,
             snackbarHost = {
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.navigationBarsPadding().imePadding(),
-                )
+                SnackbarHost(hostState = snackbarHostState)
+            },
+            bottomBar = {
+                Surface(
+                    color = FrostedCardWhite,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .imePadding(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        HorizontalDivider(color = CardHairline.copy(alpha = 0.85f))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 720.dp)
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    viewModel.save(
+                                        onSuccess = onSaved,
+                                        onError = onShowMessage,
+                                    )
+                                },
+                                enabled = !state.isSaving && !state.isSynthesizing && !state.isEnhancing,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = InkPrimary,
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .testTag("save_prompt_button"),
+                            ) {
+                                if (state.isSaving) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text("Saving…")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(
+                                            if (state.isNewEnhancedVersion) R.string.save_as_new_version else R.string.save_prompt,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             },
         ) { innerPadding ->
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 720.dp)
-                    .padding(top = innerPadding.calculateTopPadding())
-                    .navigationBarsPadding()
-                    .imePadding(),
+                    .padding(
+                        top = innerPadding.calculateTopPadding(),
+                        bottom = innerPadding.calculateBottomPadding(),
+                    ),
             ) {
                 // Header bar
                 Row(
@@ -613,6 +711,10 @@ fun PromptFormScreen(
                         EnhancementSummaryCard(
                             sourceTitle = state.enhancementSourceTitle.orEmpty(),
                             addressedFindings = state.addressedFindings,
+                            bindToTestFixture = state.enhancementBindToFixture,
+                            autoParameterizedTerms = state.autoParameterizedTerms,
+                            droppedVariables = state.droppedVariables,
+                            variableRenames = state.variableRenames,
                         )
                     } else {
                         DraftFromIdeaCard(
@@ -621,7 +723,7 @@ fun PromptFormScreen(
                             selectedOutputFormat = state.selectedOutputFormat,
                             isExpanded = state.ideaExpanded,
                             isSynthesizing = state.isSynthesizing,
-                            isSaving = state.isSaving,
+                            isSaving = state.isSaving || state.isEnhancing,
                             isGuestMode = isGuestMode,
                             errorMessage = state.synthesisError,
                             errorRequiresReauth = state.synthesisErrorRequiresReauth,
@@ -650,41 +752,50 @@ fun PromptFormScreen(
                         state.isEditMode &&
                         !isGuestMode
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                viewModel.enhanceFromCritique(
-                                    onMessage = onShowMessage,
-                                    onReauthRequired = onReauthRequired,
-                                )
-                            },
-                            enabled = !state.isEnhancing && !state.isSaving && !state.isSynthesizing,
-                            shape = CircleShape,
-                            border = BorderStroke(1.dp, IndigoPrimary),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("form_enhance_from_critique_button"),
-                        ) {
-                            if (state.isEnhancing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = IndigoPrimary,
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.enhancing_in_progress))
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoFixHigh,
-                                    contentDescription = null,
-                                    tint = IndigoPrimary,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = stringResource(R.string.enhance_from_critique),
-                                    color = IndigoPrimary,
-                                )
+                        if (state.critiqueIsStale) {
+                            Text(
+                                text = "Wording edited — save and re-evaluate in Test Bench to refresh AI Judge critique.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary,
+                                modifier = Modifier.testTag("form_critique_stale_hint"),
+                            )
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.enhanceFromCritique(
+                                        onMessage = onShowMessage,
+                                        onReauthRequired = onReauthRequired,
+                                    )
+                                },
+                                enabled = !state.isEnhancing && !state.isSaving && !state.isSynthesizing,
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, IndigoPrimary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("form_enhance_from_critique_button"),
+                            ) {
+                                if (state.isEnhancing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = IndigoPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(stringResource(R.string.enhancing_in_progress))
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoFixHigh,
+                                        contentDescription = null,
+                                        tint = IndigoPrimary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = stringResource(R.string.enhance_from_critique),
+                                        color = IndigoPrimary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -866,17 +977,32 @@ fun PromptFormScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         val ratingLabel = String.format(Locale.US, "%.1f", state.rating)
+                        val sliderEnabled = !state.isSaving
                         Slider(
                             value = state.rating.toFloat(),
                             onValueChange = viewModel::onRatingChange,
                             valueRange = PromptItem.MIN_RATING.toFloat()..PromptItem.MAX_RATING.toFloat(),
                             steps = 7,
-                            enabled = !state.isSaving,
+                            enabled = sliderEnabled,
                             colors = SliderDefaults.colors(
                                 thumbColor = IndigoPrimary,
                                 activeTrackColor = IndigoPrimary,
                                 inactiveTrackColor = IndigoSoftContainer,
                             ),
+                            thumb = {
+                                Box(
+                                    modifier = Modifier.size(48.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Surface(
+                                        modifier = Modifier.size(24.dp),
+                                        shape = CircleShape,
+                                        color = if (sliderEnabled) IndigoPrimary else InkTertiary,
+                                        border = BorderStroke(2.5.dp, Color.White),
+                                        shadowElevation = 3.dp,
+                                    ) {}
+                                }
+                            },
                             modifier = Modifier
                                 .testTag("prompt_rating_slider")
                                 .semantics {
@@ -893,50 +1019,7 @@ fun PromptFormScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Button(
-                        onClick = {
-                            viewModel.save(
-                                onSuccess = onSaved,
-                                onError = onShowMessage,
-                            )
-                        },
-                        enabled = !state.isSaving,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = InkPrimary,
-                            contentColor = Color.White,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(54.dp)
-                            .testTag("save_prompt_button"),
-                    ) {
-                        if (state.isSaving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text("Saving…")
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(
-                                    if (state.isNewEnhancedVersion) R.string.save_as_new_version else R.string.save_prompt,
-                                ),
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
             }
         }

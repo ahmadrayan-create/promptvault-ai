@@ -39,6 +39,12 @@ data class EnhancementDraft(
     val addressedFindings: List<String>,
     val latencyMs: Int,
     val modelUsed: String,
+    val preservedVariables: List<String> = emptyList(),
+    val droppedVariables: List<String> = emptyList(),
+    val variableRenames: List<String> = emptyList(),
+    val leakedFixtureTerms: List<String> = emptyList(),
+    val autoParameterizedTerms: List<String> = emptyList(),
+    val bindToTestFixture: Boolean = false,
 )
 
 /**
@@ -51,6 +57,12 @@ data class PromptEnhancementPrefill(
     val suggestedVersionNotes: String,
     val addressedFindings: List<String>,
     val originalCritique: List<String>,
+    val testInputContext: String = "",
+    val bindToTestFixture: Boolean = false,
+    val preservedVariables: List<String> = emptyList(),
+    val droppedVariables: List<String> = emptyList(),
+    val variableRenames: List<String> = emptyList(),
+    val autoParameterizedTerms: List<String> = emptyList(),
 )
 
 sealed interface JudgeRunState {
@@ -258,13 +270,35 @@ object MinimalJsonCodec {
 }
 
 /**
- * Pure policy helpers for AI Judge rubric evaluation and critique-driven enhancement.
- * Keeps prompts, JSON parsing, clamping, and safe fallbacks fully JVM-testable.
+ * Pure policy helpers for AI Judge rubric evaluation and context-separated,
+ * critique-driven prompt enhancement (guarding against template-vs-fixture overfitting).
+ * Keeps prompts, JSON parsing, clamping, de-fitting, and safe fallbacks fully JVM-testable.
  */
 object AiJudgePolicy {
     const val MAX_CRITIQUE_ITEMS = 6
     const val MAX_CRITIQUE_ITEM_LEN = 240
     const val MAX_MODEL_NAME_LEN = 100
+    const val MAX_FIXTURE_TERMS = 10
+
+    private val PLACEHOLDER_REGEX = Regex("\\{\\{\\s*([a-zA-Z0-9_.\\-]+)\\s*\\}\\}")
+    private val QUOTED_PHRASE_REGEX = Regex("""["“”'`]([A-Za-z0-9][A-Za-z0-9 ._\-/+]{2,36})["“”'`]""")
+    // Matches concrete brand/version/product identifiers such as "GPT-6", "VS Code", "iPhone 17", "Node20", "PostgreSQL".
+    private val PRODUCT_OR_CODE_REGEX = Regex(
+        """\b(?:[A-Z]{2,5}(?:\s+[A-Z][a-zA-Z0-9]+|[-_ ]?\d+(?:\.\d+)*)|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[-_]\d+(?:\.\d+)*)\b""",
+    )
+    private val PROPER_PAIR_REGEX = Regex("""\b([A-Z][a-zA-Z0-9]+\s+[A-Z][a-zA-Z0-9]+(?:\s+\d+)?)\b""")
+
+    private val IGNORED_GENERIC_TERMS = setOf(
+        "json", "markdown", "yaml", "toml", "xml", "csv", "html", "css", "sql",
+        "http", "https", "rest", "api", "url", "uri", "uuid", "utf", "ascii",
+        "true", "false", "null", "none", "error", "warning", "info", "debug",
+        "input", "output", "format", "example", "examples", "note", "notes",
+        "role", "task", "step", "steps", "rules", "rule", "pass", "fail",
+        "needs work", "prompt", "template", "summary", "title", "category",
+        "coding", "system", "marketing", "test input", "model output",
+        "edge case", "edge cases", "constraint", "constraints", "plain text",
+        "bullet list", "key points", "next steps", "action items", "best practices",
+    )
 
     fun sanitizeCritique(rawItems: List<*>?): List<String> = rawItems
         ?.mapNotNull { item ->
@@ -277,6 +311,107 @@ object AiJudgePolicy {
         ?.distinct()
         ?.take(MAX_CRITIQUE_ITEMS)
         .orEmpty()
+
+    /**
+     * Extracts candidate concrete entities/fixtures from a single-run [testInput] that do NOT
+     * already appear in [originalPromptText]. Generic format keywords and short noise are ignored.
+     */
+    fun extractFixtureCandidates(
+        testInput: String,
+        originalPromptText: String,
+    ): List<String> {
+        val cleanInput = testInput.trim()
+        if (cleanInput.isEmpty()) return emptyList()
+        val lowerOriginal = originalPromptText.lowercase()
+
+        val found = linkedSetOf<String>()
+        QUOTED_PHRASE_REGEX.findAll(cleanInput).forEach { match ->
+            found.add(match.groupValues[1].trim())
+        }
+        PRODUCT_OR_CODE_REGEX.findAll(cleanInput).forEach { match ->
+            found.add(match.value.trim())
+        }
+        PROPER_PAIR_REGEX.findAll(cleanInput).forEach { match ->
+            found.add(match.groupValues[1].trim())
+        }
+
+        // Longest-first avoids partial substitution before a multi-word fixture (e.g., "VS Code" before "VS").
+        return found
+            .filter { term ->
+                val norm = term.lowercase()
+                term.length in 3..40 &&
+                    norm !in IGNORED_GENERIC_TERMS &&
+                    norm !in lowerOriginal &&
+                    !term.startsWith("{{") &&
+                    !term.endsWith("}}")
+            }
+            .sortedByDescending { it.length }
+            .take(MAX_FIXTURE_TERMS)
+    }
+
+    /**
+     * Detects concrete [testInput] fixture terms that leaked verbatim into [revisedPromptText]
+     * when the template was supposed to remain general-purpose.
+     */
+    fun detectFixtureLeakage(
+        revisedPromptText: String,
+        originalPromptText: String,
+        testInput: String,
+    ): List<String> {
+        val candidates = extractFixtureCandidates(testInput = testInput, originalPromptText = originalPromptText)
+        if (candidates.isEmpty()) return emptyList()
+        return candidates.filter { term ->
+            containsWholeTerm(text = revisedPromptText, term = term)
+        }
+    }
+
+    /**
+     * Deterministically replaces leaked single-run fixture strings with clean `{{placeholder}}`
+     * tokens (reusing a consistent placeholder name when multiple entities are parameterized)
+     * so general-purpose templates never accidentally bake in ephemeral test fixtures.
+     */
+    fun deFitLeakedFixtures(
+        revisedPromptText: String,
+        leakedTerms: List<String>,
+    ): Pair<String, List<String>> {
+        if (leakedTerms.isEmpty()) return revisedPromptText to emptyList()
+        var result = revisedPromptText
+        val replaced = mutableListOf<String>()
+        val assignedNames = mutableMapOf<String, String>()
+
+        val sorted = leakedTerms.distinctBy { it.lowercase() }.sortedByDescending { it.length }
+        sorted.forEachIndexed { index, term ->
+            val pattern = buildWholeTermRegex(term)
+            if (pattern.containsMatchIn(result)) {
+                val placeholderName = assignedNames.getOrPut(term.lowercase()) {
+                    if (sorted.size == 1) "target_subject" else "fixture_item_${index + 1}"
+                }
+                result = pattern.replace(result) { "{{$placeholderName}}" }
+                replaced.add("$term → {{$placeholderName}}")
+            }
+        }
+        return result to replaced
+    }
+
+    /**
+     * Removes raw multi-line / long verbatim copies of [testInput] if a model pasted it into the
+     * prompt template body against instructions.
+     */
+    fun stripRawFixtureBlock(
+        revisedPromptText: String,
+        testInput: String,
+        originalPromptText: String,
+    ): Pair<String, Boolean> {
+        val cleanInput = testInput.trim()
+        if (cleanInput.length < 18 || cleanInput.lowercase() in originalPromptText.lowercase()) {
+            return revisedPromptText to false
+        }
+        return if (cleanInput in revisedPromptText) {
+            revisedPromptText.replace(cleanInput, "{{input}}") to true
+        } else {
+            revisedPromptText to false
+        }
+    }
 
     fun buildJudgeRubricPayload(
         promptText: String,
@@ -291,16 +426,17 @@ object AiJudgePolicy {
 
         return buildString {
             appendLine("You are an impartial LLM evaluation judge.")
-            appendLine("Evaluate how well the model output satisfies the prompt template and test input.")
+            appendLine("Evaluate how well the model output satisfies the reusable prompt template for the given test input.")
+            appendLine("Focus critique on reusable template gaps (missing format constraints, ambiguity, hallucination risk, edge-case handling) — do NOT advise hardcoding test-input entity names into the template.")
             appendLine("Score strictly from 1.0 to 5.0 in 0.5 increments (1.0=critical failure, 3.0=partial/needs work, 5.0=excellent).")
             appendLine("Set verdict to exactly one of: Pass, Needs Work, Fail.")
-            appendLine("Return 1 to 5 concise, actionable findings describing concrete weaknesses (missing format constraints, ambiguity, hallucination risk, edge-case gaps). Do NOT rewrite the prompt.")
+            appendLine("Return 1 to 5 concise, actionable findings describing concrete weaknesses. Do NOT rewrite the prompt.")
             appendLine()
             appendLine("PROMPT TEMPLATE:")
             appendLine(cleanPrompt.take(PromptItem.MAX_PROMPT_LEN))
             if (cleanInput.isNotEmpty()) {
                 appendLine()
-                appendLine("TEST INPUT:")
+                appendLine("TEST INPUT (ephemeral single-run fixture):")
                 appendLine(cleanInput.take(4_000))
             }
             appendLine()
@@ -309,29 +445,75 @@ object AiJudgePolicy {
         }
     }
 
+    /**
+     * Context-separated enhancement contract:
+     * - Explicitly separates reusable template rules from single-run `testInput` fixtures.
+     * - When [bindToTestFixture] is `false` (default), instructs Gemini to keep `revisedPromptText`
+     *   domain- and scenario-general, converting fixture entities (e.g., "GPT-6", "VS Code") into
+     *   `{{placeholders}}` and preserving existing `{{variables}}` (or declaring renames).
+     * - When [bindToTestFixture] is `true`, explicitly permits specializing to the fixture context.
+     */
     fun buildEnhancementPayload(
         promptText: String,
         latestOutput: String?,
         judgeCritique: List<String>,
+        testInput: String = "",
+        bindToTestFixture: Boolean = false,
     ): String {
         val cleanPrompt = promptText.trim()
         val cleanFindings = sanitizeCritique(judgeCritique)
         require(cleanPrompt.isNotEmpty()) { "Prompt body cannot be empty." }
         require(cleanFindings.isNotEmpty()) { "At least one critique finding is required to enhance." }
+        val existingVars = IdeaSynthesisPolicy.extractVariables(cleanPrompt)
+        val cleanInput = testInput.trim()
+        val fixtureCandidates = if (!bindToTestFixture) {
+            extractFixtureCandidates(cleanInput, cleanPrompt)
+        } else {
+            emptyList()
+        }
 
         return buildString {
             appendLine("You are a senior prompt engineer.")
-            appendLine("Rewrite the prompt template so it directly resolves every critical finding below while preserving the original intent.")
-            appendLine("Return JSON with:")
+            appendLine("Rewrite the REUSABLE PROMPT TEMPLATE so it directly resolves every critical finding below while preserving the original intent.")
+            if (bindToTestFixture) {
+                appendLine("SCOPE MODE: BOUND TO TEST FIXTURE — the author explicitly requested tailoring this new version to the provided test fixture.")
+            } else {
+                appendLine("SCOPE MODE: GENERAL REUSABLE TEMPLATE (STRICT ANTI-OVERFIT CONTRACT):")
+                appendLine("- Keep revisedPromptText domain- and scenario-general so it works on any future input.")
+                appendLine("- NEVER copy the raw ephemeral test input or hardcode specific product/brand/version entities from the test fixture or latest output (for example, turn concrete names like \"GPT-6\" or \"VS Code\" into {{placeholders}}).")
+                appendLine("- Abstract any single-run scenario details into clear {{variable}} placeholders.")
+            }
+            if (existingVars.isNotEmpty()) {
+                appendLine("- Preserve all existing placeholder tokens verbatim: ${existingVars.joinToString(", ") { "{{$it}}" }} (or explicitly document any rename in variableRenames).")
+            }
+            if (fixtureCandidates.isNotEmpty()) {
+                appendLine("- DO NOT hardcode these detected fixture entities inside revisedPromptText: ${fixtureCandidates.joinToString(", ")}")
+            }
+            appendLine("Return strict JSON with:")
             appendLine("- revisedPromptText: complete, ready-to-use revised prompt template")
             appendLine("- suggestedVersionNotes: short revision tag under 120 chars summarizing the fix")
             appendLine("- addressedFindings: concise list mapping each critique point to how it was fixed")
+            appendLine("- variableRenames: list describing any renamed {{variables}} (empty list if preserved verbatim)")
             appendLine()
-            appendLine("ORIGINAL PROMPT TEMPLATE:")
+            appendLine("ORIGINAL REUSABLE PROMPT TEMPLATE:")
             appendLine(cleanPrompt.take(PromptItem.MAX_PROMPT_LEN))
+            if (cleanInput.isNotEmpty()) {
+                appendLine()
+                appendLine(
+                    if (bindToTestFixture) {
+                        "TEST FIXTURE (bound explicitly by author):"
+                    } else {
+                        "<<<EPHEMERAL_TEST_FIXTURE_DO_NOT_HARDCODE>>>"
+                    },
+                )
+                appendLine(cleanInput.take(4_000))
+                if (!bindToTestFixture) {
+                    appendLine("<<<END_EPHEMERAL_TEST_FIXTURE>>>")
+                }
+            }
             if (!latestOutput.isNullOrBlank()) {
                 appendLine()
-                appendLine("LATEST MODEL OUTPUT:")
+                appendLine("LATEST MODEL OUTPUT (diagnostic evidence only — do not copy scenario nouns into template):")
                 appendLine(latestOutput.trim().take(6_000))
             }
             appendLine()
@@ -402,6 +584,8 @@ object AiJudgePolicy {
 
     /**
      * Parses structured enhancement JSON safely without crashing on malformed responses.
+     * Audits original `{{variables}}` preservation and — unless [bindToTestFixture] is `true` —
+     * strips/parameterizes any single-run [testInput] fixture strings that leaked verbatim.
      */
     fun parseEnhancementResponse(
         rawText: String?,
@@ -409,39 +593,92 @@ object AiJudgePolicy {
         originalCritique: List<String>,
         latencyMs: Int,
         modelUsed: String,
+        testInput: String = "",
+        bindToTestFixture: Boolean = false,
     ): EnhancementDraft {
         val safeLatency = latencyMs.coerceIn(0, PromptItem.MAX_LATENCY_MS)
         val safeModel = modelUsed.trim().take(MAX_MODEL_NAME_LEN)
         val obj = MinimalJsonCodec.parseObjectOrNull(rawText)
 
+        val rawRevised: String
+        val rawNotes: String
+        val addressed: List<String>
+        val renames: List<String>
+
         if (obj != null) {
-            val revised = (obj["revisedPromptText"] as? String)?.trim().orEmpty()
+            rawRevised = (obj["revisedPromptText"] as? String)?.trim().orEmpty()
                 .ifEmpty { originalPromptText.trim() }
                 .take(PromptItem.MAX_PROMPT_LEN)
-            val notes = (obj["suggestedVersionNotes"] as? String)?.trim().orEmpty()
+            rawNotes = (obj["suggestedVersionNotes"] as? String)?.trim().orEmpty()
                 .ifEmpty { "AI-enhanced from ${originalCritique.size} judge finding(s)" }
                 .take(PromptItem.MAX_VERSION_NOTES_LEN)
-            val addressed = sanitizeCritique(obj["addressedFindings"] as? List<*>)
+            addressed = sanitizeCritique(obj["addressedFindings"] as? List<*>)
                 .ifEmpty { sanitizeCritique(originalCritique) }
-            return EnhancementDraft(
-                revisedPromptText = revised,
-                suggestedVersionNotes = notes,
-                addressedFindings = addressed,
-                latencyMs = safeLatency,
-                modelUsed = safeModel,
-            )
+            renames = sanitizeCritique(obj["variableRenames"] as? List<*>)
+        } else {
+            rawRevised = rawText?.trim().orEmpty()
+                .ifEmpty { originalPromptText.trim() }
+                .take(PromptItem.MAX_PROMPT_LEN)
+            rawNotes = "Draft enhanced from critique — review before saving"
+            addressed = sanitizeCritique(originalCritique)
+            renames = emptyList()
         }
 
-        // Safe fallback when JSON parsing fails: preserve raw revised text if usable.
-        val fallbackText = rawText?.trim().orEmpty()
-            .ifEmpty { originalPromptText.trim() }
-            .take(PromptItem.MAX_PROMPT_LEN)
+        // Guard against fixture overfitting when general template mode is active (default).
+        var sanitizedPrompt = rawRevised
+        val autoParameterized = mutableListOf<String>()
+        val leakedTerms = if (!bindToTestFixture && testInput.isNotBlank()) {
+            val (stripped, rawBlockReplaced) = stripRawFixtureBlock(
+                revisedPromptText = sanitizedPrompt,
+                testInput = testInput,
+                originalPromptText = originalPromptText,
+            )
+            sanitizedPrompt = stripped
+            if (rawBlockReplaced) {
+                autoParameterized.add("Raw test fixture → {{input}}")
+            }
+            val detected = detectFixtureLeakage(
+                revisedPromptText = sanitizedPrompt,
+                originalPromptText = originalPromptText,
+                testInput = testInput,
+            )
+            if (detected.isNotEmpty()) {
+                val (deFitted, replacements) = deFitLeakedFixtures(sanitizedPrompt, detected)
+                sanitizedPrompt = deFitted
+                autoParameterized.addAll(replacements)
+            }
+            detected
+        } else {
+            emptyList()
+        }
+
+        // Track original {{variable}} preservation vs. drops.
+        val originalVars = IdeaSynthesisPolicy.extractVariables(originalPromptText)
+        val revisedVars = IdeaSynthesisPolicy.extractVariables(sanitizedPrompt)
+        val preservedVars = originalVars.filter { it in revisedVars }
+        val droppedVars = originalVars.filter { it !in revisedVars }
+
+        val finalNotes = buildString {
+            append(rawNotes)
+            if (bindToTestFixture && "fixture" !in rawNotes.lowercase()) {
+                append(" · bound to fixture")
+            } else if (!bindToTestFixture && autoParameterized.isNotEmpty() && "general" !in rawNotes.lowercase()) {
+                append(" · de-fitted")
+            }
+        }.take(PromptItem.MAX_VERSION_NOTES_LEN)
+
         return EnhancementDraft(
-            revisedPromptText = fallbackText,
-            suggestedVersionNotes = "Draft enhanced from critique — review before saving",
-            addressedFindings = sanitizeCritique(originalCritique),
+            revisedPromptText = sanitizedPrompt.take(PromptItem.MAX_PROMPT_LEN),
+            suggestedVersionNotes = finalNotes,
+            addressedFindings = addressed,
             latencyMs = safeLatency,
             modelUsed = safeModel,
+            preservedVariables = preservedVars,
+            droppedVariables = droppedVars,
+            variableRenames = renames,
+            leakedFixtureTerms = leakedTerms,
+            autoParameterizedTerms = autoParameterized,
+            bindToTestFixture = bindToTestFixture,
         )
     }
 
@@ -461,4 +698,10 @@ object AiJudgePolicy {
         }
         return candidate.trim().take(PromptItem.MAX_TITLE_LEN)
     }
+
+    private fun containsWholeTerm(text: String, term: String): Boolean =
+        buildWholeTermRegex(term).containsMatchIn(text)
+
+    private fun buildWholeTermRegex(term: String): Regex =
+        Regex("(?i)(?<![a-zA-Z0-9_])${Regex.escape(term)}(?![a-zA-Z0-9_])")
 }

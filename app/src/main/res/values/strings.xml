@@ -67,4 +67,5 @@
     <string name="generating_prompt">Synthesizing draft…</string>
     <string name="new_from_idea">New from Idea</string>
     <string name="cd_toggle_idea_drafter">Toggle Draft from Idea panel</string>
+    <string name="bind_to_test_fixture">Bind to this test fixture</string>
 </resources>

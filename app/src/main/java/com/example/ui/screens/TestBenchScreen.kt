@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
@@ -73,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import com.example.R
 import com.example.data.model.EvalErrorCategory
 import com.example.data.model.EvalRunState
+import com.example.data.model.IdeaSynthesisPolicy
 import com.example.data.model.JudgeRunState
 import com.example.data.model.PromptEnhancementPrefill
 import com.example.data.model.PromptItem
@@ -98,11 +100,13 @@ import com.example.ui.theme.IndigoSoftContainer
 import com.example.ui.theme.InkPrimary
 import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.InkTertiary
+import com.example.ui.theme.LatencyFastFg
 import com.example.ui.theme.MonoBadgeStyle
 import com.example.ui.theme.MonoCodeStyle
 import com.example.ui.theme.SolidCardWhite
 import com.example.ui.theme.SubtleSurfaceTint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -125,6 +129,12 @@ data class TestBenchUiState(
     val displayedJudgeCritique: List<String> = prompt.judgeCritique,
     val displayedJudgeLatencyMs: Int? = prompt.judgeLatencyMs,
     val displayedJudgeModel: String? = prompt.judgeModel,
+    val judgeIsStale: Boolean = false,
+    val judgeStaleReason: String? = null,
+    val judgedTestInputSnapshot: String? = null,
+    val judgedOutputSnapshot: String? = null,
+    val lastRunTestInput: String? = null,
+    val bindToTestFixture: Boolean = false,
     val isEnhancing: Boolean = false,
 )
 
@@ -172,7 +182,57 @@ class TestBenchViewModel(
     }
 
     fun onTestInputChange(value: String) {
-        _uiState.update { it.copy(testInput = value) }
+        _uiState.update { state ->
+            val hasDisplayedJudge = state.displayedJudgeScore != null || state.displayedJudgeCritique.isNotEmpty()
+            val cleanNext = value.trim()
+            val judgedInput = state.judgedTestInputSnapshot
+            val outputChanged = state.judgedOutputSnapshot != null && state.displayedOutput != state.judgedOutputSnapshot
+            val inputDiverged = hasDisplayedJudge && judgedInput != null && cleanNext != judgedInput
+            state.copy(
+                testInput = value,
+                judgeIsStale = state.judgeIsStale.takeIf { outputChanged || (hasDisplayedJudge && judgedInput == null) }
+                    ?: inputDiverged,
+                judgeStaleReason = when {
+                    outputChanged -> state.judgeStaleReason
+                    inputDiverged -> "Test input changed — re-run and Re-Judge before enhancing."
+                    else -> null
+                },
+            )
+        }
+    }
+
+    fun onBindToFixtureChange(enabled: Boolean) {
+        _uiState.update { it.copy(bindToTestFixture = enabled) }
+    }
+
+    /**
+     * Clears active in-memory judge state when a new evaluation completes so a previous
+     * critique can never be displayed or fed into **Enhance from Critique** for a new output.
+     * Persisted Firestore/Room judge fields stay untouched until a fresh judge run succeeds.
+     */
+    internal fun invalidateJudgeForNewRun() {
+        _uiState.update { state ->
+            val hadJudge = state.displayedJudgeScore != null ||
+                state.displayedJudgeVerdict != null ||
+                state.displayedJudgeCritique.isNotEmpty()
+            state.copy(
+                judgeState = JudgeRunState.Idle,
+                displayedJudgeScore = null,
+                displayedJudgeVerdict = null,
+                displayedJudgeCritique = emptyList(),
+                displayedJudgeLatencyMs = null,
+                displayedJudgeModel = null,
+                judgeIsStale = hadJudge,
+                judgeStaleReason = if (hadJudge) {
+                    "Re-run completed — previous AI Judge rating cleared. Tap Rate with AI Judge to evaluate this output."
+                } else {
+                    null
+                },
+                judgedTestInputSnapshot = null,
+                judgedOutputSnapshot = null,
+                bindToTestFixture = false,
+            )
+        }
     }
 
     fun onConnectivityChanged(isOnline: Boolean, onMessage: (String) -> Unit) {
@@ -223,8 +283,11 @@ class TestBenchViewModel(
                     },
                 )
                 if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val hadJudge = state.displayedJudgeScore != null ||
+                        state.displayedJudgeVerdict != null ||
+                        state.displayedJudgeCritique.isNotEmpty()
+                    state.copy(
                         runState = EvalRunState.Success(
                             text = completion.text,
                             latencyMs = completion.latencyMs,
@@ -233,7 +296,24 @@ class TestBenchViewModel(
                         displayedOutput = completion.text,
                         displayedLatencyMs = completion.latencyMs,
                         lastModelUsed = completion.modelUsed,
+                        lastRunTestInput = current.testInput.trim(),
                         hasUnsavedSnapshot = true,
+                        // Invalidate stale active judge rating whenever a new output is generated.
+                        judgeState = JudgeRunState.Idle,
+                        displayedJudgeScore = null,
+                        displayedJudgeVerdict = null,
+                        displayedJudgeCritique = emptyList(),
+                        displayedJudgeLatencyMs = null,
+                        displayedJudgeModel = null,
+                        judgeIsStale = hadJudge,
+                        judgeStaleReason = if (hadJudge) {
+                            "Re-run completed — previous AI Judge rating cleared. Tap Rate with AI Judge to evaluate this output."
+                        } else {
+                            null
+                        },
+                        judgedTestInputSnapshot = null,
+                        judgedOutputSnapshot = null,
+                        bindToTestFixture = false,
                     )
                 }
             } catch (e: CancellationException) {
@@ -392,6 +472,10 @@ class TestBenchViewModel(
                         displayedJudgeCritique = evaluation.critique,
                         displayedJudgeLatencyMs = evaluation.latencyMs,
                         displayedJudgeModel = evaluation.modelUsed,
+                        judgeIsStale = false,
+                        judgeStaleReason = null,
+                        judgedTestInputSnapshot = current.testInput.trim(),
+                        judgedOutputSnapshot = output,
                         prompt = state.prompt.copy(
                             judgeScore = evaluation.score,
                             judgeVerdict = evaluation.verdict,
@@ -464,6 +548,10 @@ class TestBenchViewModel(
         }
         val current = _uiState.value
         val critique = current.displayedJudgeCritique
+        if (current.judgeIsStale) {
+            onMessage("AI Judge rating is outdated for the current input or output. Re-Judge first.")
+            return
+        }
         if (critique.isEmpty()) {
             onMessage("Run AI Judge first to produce critique findings.")
             return
@@ -471,12 +559,17 @@ class TestBenchViewModel(
         val token = enhanceCoalescer.tryAcquire() ?: return
         _uiState.update { it.copy(isEnhancing = true) }
 
+        val fixtureInput = (current.judgedTestInputSnapshot ?: current.lastRunTestInput ?: current.testInput).trim()
+        val bindFixture = current.bindToTestFixture
+
         activeScope.launch {
             try {
                 val draft = service.runPromptEnhancement(
                     promptText = current.prompt.promptText,
                     latestOutput = current.displayedOutput,
                     judgeCritique = critique,
+                    testInput = fixtureInput,
+                    bindToTestFixture = bindFixture,
                     sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
                     onFallback = { fallbackModel ->
                         if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
@@ -492,6 +585,12 @@ class TestBenchViewModel(
                         suggestedVersionNotes = draft.suggestedVersionNotes,
                         addressedFindings = draft.addressedFindings,
                         originalCritique = critique,
+                        testInputContext = fixtureInput,
+                        bindToTestFixture = draft.bindToTestFixture,
+                        preservedVariables = draft.preservedVariables,
+                        droppedVariables = draft.droppedVariables,
+                        variableRenames = draft.variableRenames,
+                        autoParameterizedTerms = draft.autoParameterizedTerms,
                     ),
                 )
             } catch (e: CancellationException) {
@@ -532,7 +631,18 @@ fun TestBenchScreen(
     val isJudging by viewModel.isJudging.collectAsStateWithLifecycle()
     val missingPromptMessage by viewModel.missingPromptMessage.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
-    var previewExpanded by remember { mutableStateOf(true) }
+    var previewExpanded by remember(state.prompt.id) { mutableStateOf(false) }
+    var copiedFeedback by remember { mutableStateOf(false) }
+    val templateVariables = remember(state.prompt.promptText) {
+        IdeaSynthesisPolicy.extractVariables(state.prompt.promptText)
+    }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1500L)
+            copiedFeedback = false
+        }
+    }
 
     LaunchedEffect(missingPromptMessage) {
         val msg = missingPromptMessage
@@ -606,7 +716,7 @@ fun TestBenchScreen(
                             text = state.prompt.title,
                             style = MaterialTheme.typography.headlineSmall,
                             color = InkPrimary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
@@ -660,8 +770,12 @@ fun TestBenchScreen(
                                 color = InkPrimary,
                             )
                             RatingBadge(rating = state.prompt.safeRating())
-                            Spacer(modifier = Modifier.weight(1f))
-                            VersionTag(versionNotes = state.prompt.versionNotes)
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                VersionTag(versionNotes = state.prompt.versionNotes)
+                            }
                             IconButton(
                                 onClick = { previewExpanded = !previewExpanded },
                                 modifier = Modifier.testTag("toggle_prompt_preview_button"),
@@ -809,6 +923,15 @@ fun TestBenchScreen(
                                 style = MaterialTheme.typography.labelLarge,
                                 color = InkPrimary,
                             )
+                            if (templateVariables.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Template placeholders: ${templateVariables.joinToString(", ") { "{{$it}}" }}",
+                                    style = MonoBadgeStyle,
+                                    color = IndigoPrimary,
+                                    modifier = Modifier.testTag("test_bench_placeholders_hint"),
+                                )
+                            }
                             Spacer(modifier = Modifier.height(6.dp))
                             OutlinedTextField(
                                 value = state.testInput,
@@ -963,19 +1086,20 @@ fun TestBenchScreen(
                                     IconButton(
                                         onClick = {
                                             clipboard.setText(AnnotatedString(state.displayedOutput.orEmpty()))
+                                            copiedFeedback = true
                                             onShowMessage("Output copied to clipboard.")
                                         },
                                         modifier = Modifier.testTag("copy_output_button"),
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Outlined.ContentCopy,
-                                            contentDescription = stringResource(R.string.cd_copy_output),
-                                            tint = InkSecondary,
+                                            imageVector = if (copiedFeedback) Icons.Rounded.Check else Icons.Outlined.ContentCopy,
+                                            contentDescription = if (copiedFeedback) "Output copied" else stringResource(R.string.cd_copy_output),
+                                            tint = if (copiedFeedback) LatencyFastFg else InkSecondary,
                                             modifier = Modifier.size(19.dp),
                                         )
                                     }
                                 }
-                                OutlinedButton(
+                                Button(
                                     onClick = {
                                         viewModel.saveSnapshot(
                                             onSuccess = onShowMessage,
@@ -984,9 +1108,11 @@ fun TestBenchScreen(
                                     },
                                     enabled = canSaveSnapshot,
                                     shape = CircleShape,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (canSaveSnapshot) IndigoPrimary else CardHairline,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = IndigoPrimary,
+                                        contentColor = Color.White,
+                                        disabledContainerColor = IndigoPrimary.copy(alpha = 0.08f),
+                                        disabledContentColor = InkSecondary.copy(alpha = 0.50f),
                                     ),
                                     modifier = Modifier
                                         .height(48.dp)
@@ -1002,13 +1128,11 @@ fun TestBenchScreen(
                                         Icon(
                                             imageVector = Icons.Outlined.BookmarkAdd,
                                             contentDescription = null,
-                                            tint = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
                                             modifier = Modifier.size(18.dp),
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
                                             text = stringResource(R.string.save_snapshot),
-                                            color = if (canSaveSnapshot) IndigoPrimary else InkTertiary,
                                             maxLines = 1,
                                         )
                                     }
@@ -1095,7 +1219,7 @@ fun TestBenchScreen(
 
                     // AI Judge Rubric Card (separate from manual rating; gated in Guest Mode)
                     val canRateWithJudge = !state.displayedOutput.isNullOrBlank() && !isRunning
-                    if (canRateWithJudge || state.displayedJudgeScore != null) {
+                    if (canRateWithJudge || state.displayedJudgeScore != null || state.judgeIsStale) {
                         JudgeCritiqueCard(
                             score = state.displayedJudgeScore,
                             verdict = state.displayedJudgeVerdict,
@@ -1106,6 +1230,11 @@ fun TestBenchScreen(
                             isJudging = isJudging,
                             isEnhancing = state.isEnhancing,
                             isGuestMode = isGuestMode,
+                            isJudgeStale = state.judgeIsStale,
+                            judgeStaleReason = state.judgeStaleReason,
+                            bindToTestFixture = state.bindToTestFixture,
+                            hasTestInput = state.testInput.isNotBlank() || !state.lastRunTestInput.isNullOrBlank(),
+                            onBindToFixtureChange = viewModel::onBindToFixtureChange,
                             onRateClick = {
                                 viewModel.rateWithAiJudge(
                                     onMessage = onShowMessage,

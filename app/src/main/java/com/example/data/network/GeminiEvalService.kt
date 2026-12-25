@@ -174,7 +174,10 @@ object GeminiFailoverPolicy {
                     canRetry = true,
                 )
 
-            "app check" in raw || "403" in raw || "401" in raw || "unauthorized" in raw || "permission denied" in raw ->
+            "app check" in raw ||
+                Regex("\\b(?:401|403)\\b").containsMatchIn(raw) ||
+                "unauthorized" in raw ||
+                "permission denied" in raw ->
                 GeminiEvalException(
                     message = "Session or App Check verification failed (401/403). Please sign in again.",
                     isOffline = false,
@@ -183,7 +186,13 @@ object GeminiFailoverPolicy {
                     requiresReauth = true,
                 )
 
-            e is QuotaExceededException || "429" in raw || "quota" in raw || "rate limit" in raw ->
+            e is QuotaExceededException ||
+                Regex("\\b429\\b").containsMatchIn(raw) ||
+                "quota" in raw ||
+                "rate limit" in raw ||
+                "too many requests" in raw ||
+                "resource exhausted" in raw ||
+                "resource_exhausted" in raw ->
                 GeminiEvalException(
                     message = "Rate limit reached (429). Wait a moment and tap Retry.",
                     isOffline = false,
@@ -191,7 +200,7 @@ object GeminiFailoverPolicy {
                     canRetry = true,
                 )
 
-            "400" in raw || "invalid argument" in raw ->
+            Regex("\\b400\\b").containsMatchIn(raw) || "invalid argument" in raw ->
                 GeminiEvalException(
                     message = "Request rejected (400). Check prompt wording and try again.",
                     isOffline = false,
@@ -199,7 +208,11 @@ object GeminiFailoverPolicy {
                     canRetry = false,
                 )
 
-            "500" in raw || "502" in raw || "503" in raw || "504" in raw || "unavailable" in raw || "overloaded" in raw ->
+            TRANSIENT_HTTP_REGEX.containsMatchIn(raw) ||
+                "unavailable" in raw ||
+                "overloaded" in raw ||
+                "high demand" in raw ||
+                "deadline exceeded" in raw ->
                 GeminiEvalException(
                     message = "Gemini service is temporarily busy (5xx). Tap Retry shortly.",
                     isOffline = false,
@@ -255,11 +268,15 @@ class GeminiEvalService(
     private val enhanceResponseSchema: Schema by lazy {
         Schema.obj(
             properties = mapOf(
-                "revisedPromptText" to Schema.string(description = "Complete revised prompt template addressing all findings"),
+                "revisedPromptText" to Schema.string(description = "Complete revised prompt template addressing all findings without hardcoding ephemeral fixtures"),
                 "suggestedVersionNotes" to Schema.string(description = "Short revision note summarizing the changes"),
                 "addressedFindings" to Schema.array(
                     items = Schema.string(description = "Brief note showing how a finding was resolved"),
                     description = "List mapping critique points to applied fixes",
+                ),
+                "variableRenames" to Schema.array(
+                    items = Schema.string(description = "Optional mapping like old_var -> new_var if any placeholder was renamed"),
+                    description = "Empty when original {{variables}} are preserved verbatim",
                 ),
             ),
         )
@@ -448,16 +465,26 @@ class GeminiEvalService(
     /**
      * Rewrites a prompt template around the AI Judge's critical findings, returning a draft
      * intended to be saved as a **New Version** (never silently overwriting the original).
+     * Separates reusable template rules from ephemeral [testInput] fixtures unless
+     * [bindToTestFixture] is explicitly enabled by the user.
      */
     suspend fun runPromptEnhancement(
         promptText: String,
         latestOutput: String?,
         judgeCritique: List<String>,
+        testInput: String = "",
+        bindToTestFixture: Boolean = false,
         sessionGuard: () -> Boolean = { true },
         onFallback: (fallbackModelName: String) -> Unit = {},
     ): EnhancementDraft {
         val cleanCritique = AiJudgePolicy.sanitizeCritique(judgeCritique)
-        val payload = AiJudgePolicy.buildEnhancementPayload(promptText, latestOutput, cleanCritique)
+        val payload = AiJudgePolicy.buildEnhancementPayload(
+            promptText = promptText,
+            latestOutput = latestOutput,
+            judgeCritique = cleanCritique,
+            testInput = testInput,
+            bindToTestFixture = bindToTestFixture,
+        )
         val (rawJson, latencyMs, modelName) = executeStructuredCall(
             payload = payload,
             primary = primaryEnhanceModel,
@@ -472,6 +499,8 @@ class GeminiEvalService(
             originalCritique = cleanCritique,
             latencyMs = latencyMs,
             modelUsed = modelName,
+            testInput = testInput,
+            bindToTestFixture = bindToTestFixture,
         )
     }
 

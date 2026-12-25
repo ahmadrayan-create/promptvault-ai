@@ -7,12 +7,12 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -61,6 +64,7 @@ import com.example.data.model.IdeaSynthesisPolicy
 import com.example.data.model.SynthesisOutputFormat
 import com.example.data.model.SynthesisPersona
 import com.example.ui.theme.CardHairline
+import com.example.ui.theme.FrostedCardWhite
 import com.example.ui.theme.IndigoPrimary
 import com.example.ui.theme.IndigoSoftContainer
 import com.example.ui.theme.InkPrimary
@@ -216,85 +220,77 @@ fun DraftFromIdeaCard(
                     ),
                 )
 
-                // Optional Target Persona chips
+                // Optional Target Persona chips with scroll fade affordance
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "Target persona (optional)",
                         style = MaterialTheme.typography.labelMedium,
                         color = InkSecondary,
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        SynthesisPersona.entries.forEach { persona ->
-                            val selected = selectedPersona == persona
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onTogglePersona(persona) },
+                    ScrollFadedChipRow(
+                        items = SynthesisPersona.entries,
+                        keyProvider = { it.name },
+                    ) { persona ->
+                        val selected = selectedPersona == persona
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onTogglePersona(persona) },
+                            enabled = !isSynthesizing && !isSaving,
+                            label = { Text(persona.label, maxLines = 1) },
+                            shape = CircleShape,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = IndigoSoftContainer,
+                                selectedLabelColor = OnIndigoSoft,
+                                containerColor = SolidCardWhite.copy(alpha = 0.85f),
+                                labelColor = InkSecondary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
                                 enabled = !isSynthesizing && !isSaving,
-                                label = { Text(persona.label, maxLines = 1) },
-                                shape = CircleShape,
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = IndigoSoftContainer,
-                                    selectedLabelColor = OnIndigoSoft,
-                                    containerColor = SolidCardWhite.copy(alpha = 0.85f),
-                                    labelColor = InkSecondary,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = !isSynthesizing && !isSaving,
-                                    selected = selected,
-                                    borderColor = CardHairline,
-                                    selectedBorderColor = IndigoPrimary.copy(alpha = 0.5f),
-                                ),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("idea_persona_${persona.name.lowercase()}"),
-                            )
-                        }
+                                selected = selected,
+                                borderColor = CardHairline,
+                                selectedBorderColor = IndigoPrimary.copy(alpha = 0.5f),
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("idea_persona_${persona.name.lowercase()}"),
+                        )
                     }
                 }
 
-                // Optional Output Format chips
+                // Optional Output Format chips with scroll fade affordance
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "Output format (optional)",
                         style = MaterialTheme.typography.labelMedium,
                         color = InkSecondary,
                     )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        SynthesisOutputFormat.entries.forEach { format ->
-                            val selected = selectedOutputFormat == format
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onToggleOutputFormat(format) },
+                    ScrollFadedChipRow(
+                        items = SynthesisOutputFormat.entries,
+                        keyProvider = { it.name },
+                    ) { format ->
+                        val selected = selectedOutputFormat == format
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onToggleOutputFormat(format) },
+                            enabled = !isSynthesizing && !isSaving,
+                            label = { Text(format.label, maxLines = 1) },
+                            shape = CircleShape,
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = IndigoSoftContainer,
+                                selectedLabelColor = OnIndigoSoft,
+                                containerColor = SolidCardWhite.copy(alpha = 0.85f),
+                                labelColor = InkSecondary,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
                                 enabled = !isSynthesizing && !isSaving,
-                                label = { Text(format.label, maxLines = 1) },
-                                shape = CircleShape,
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = IndigoSoftContainer,
-                                    selectedLabelColor = OnIndigoSoft,
-                                    containerColor = SolidCardWhite.copy(alpha = 0.85f),
-                                    labelColor = InkSecondary,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = !isSynthesizing && !isSaving,
-                                    selected = selected,
-                                    borderColor = CardHairline,
-                                    selectedBorderColor = IndigoPrimary.copy(alpha = 0.5f),
-                                ),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("idea_format_${format.name.lowercase()}"),
-                            )
-                        }
+                                selected = selected,
+                                borderColor = CardHairline,
+                                selectedBorderColor = IndigoPrimary.copy(alpha = 0.5f),
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("idea_format_${format.name.lowercase()}"),
+                        )
                     }
                 }
 
@@ -339,6 +335,8 @@ fun DraftFromIdeaCard(
                     colors = ButtonDefaults.buttonColors(
                         containerColor = IndigoPrimary,
                         contentColor = Color.White,
+                        disabledContainerColor = IndigoPrimary.copy(alpha = 0.12f),
+                        disabledContentColor = InkSecondary.copy(alpha = 0.72f),
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -603,5 +601,55 @@ private fun VariableTokenChip(
             color = OnIndigoSoft,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
+    }
+}
+
+@Composable
+private fun <T> ScrollFadedChipRow(
+    items: List<T>,
+    keyProvider: (T) -> Any,
+    modifier: Modifier = Modifier,
+    chipContent: @Composable (T) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val fadeColor = FrostedCardWhite
+
+    Box(modifier = modifier.fillMaxWidth()) {
+        LazyRow(
+            state = listState,
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(end = 36.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(items = items, key = keyProvider) { item ->
+                chipContent(item)
+            }
+        }
+        if (listState.canScrollBackward) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .width(24.dp)
+                    .height(48.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(fadeColor, Color.Transparent),
+                        ),
+                    ),
+            )
+        }
+        if (listState.canScrollForward) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(42.dp)
+                    .height(48.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, fadeColor),
+                        ),
+                    ),
+            )
+        }
     }
 }

@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -138,11 +140,16 @@ fun JudgeCritiqueCard(
     isJudging: Boolean,
     isEnhancing: Boolean,
     isGuestMode: Boolean,
+    isJudgeStale: Boolean = false,
+    judgeStaleReason: String? = null,
+    bindToTestFixture: Boolean = false,
+    hasTestInput: Boolean = false,
+    onBindToFixtureChange: (Boolean) -> Unit = {},
     onRateClick: () -> Unit,
     onEnhanceClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var findingsExpanded by remember(critique.size) { mutableStateOf(critique.isNotEmpty()) }
+    var findingsExpanded by remember(score, critique.size) { mutableStateOf(critique.isNotEmpty()) }
 
     FrostedBentoCard(
         modifier = modifier
@@ -184,6 +191,32 @@ fun JudgeCritiqueCard(
             }
             if (score != null) {
                 JudgeScoreBadge(score = score, verdict = verdict, compact = true)
+            }
+        }
+
+        if (isJudgeStale && !judgeStaleReason.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(LatencyMidBg, RoundedCornerShape(12.dp))
+                    .padding(10.dp)
+                    .testTag("judge_stale_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = LatencyMidFg,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = judgeStaleReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = InkPrimary,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
@@ -310,7 +343,45 @@ fun JudgeCritiqueCard(
                 }
             }
 
-            if (critique.isNotEmpty()) {
+            if (critique.isNotEmpty() && !isJudgeStale) {
+                if (hasTestInput) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(enabled = !isJudging && !isEnhancing) {
+                                onBindToFixtureChange(!bindToTestFixture)
+                            }
+                            .padding(vertical = 2.dp)
+                            .testTag("bind_to_fixture_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = bindToTestFixture,
+                            onCheckedChange = onBindToFixtureChange,
+                            enabled = !isJudging && !isEnhancing,
+                            colors = CheckboxDefaults.colors(checkedColor = IndigoPrimary),
+                            modifier = Modifier.testTag("bind_to_fixture_checkbox"),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.bind_to_test_fixture),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = InkPrimary,
+                            )
+                            Text(
+                                text = if (bindToTestFixture) {
+                                    "Allows specializing wording to this test input."
+                                } else {
+                                    "Off (default): keeps template general with {{placeholders}}."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary,
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Button(
                     onClick = onEnhanceClick,
@@ -356,6 +427,10 @@ fun JudgeCritiqueCard(
 fun EnhancementSummaryCard(
     sourceTitle: String,
     addressedFindings: List<String>,
+    bindToTestFixture: Boolean = false,
+    autoParameterizedTerms: List<String> = emptyList(),
+    droppedVariables: List<String> = emptyList(),
+    variableRenames: List<String> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     FrostedBentoCard(
@@ -387,6 +462,68 @@ fun EnhancementSummaryCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = InkSecondary,
                 )
+            }
+            Surface(
+                shape = CircleShape,
+                color = if (bindToTestFixture) LatencyMidBg else IndigoSoftContainer,
+            ) {
+                Text(
+                    text = if (bindToTestFixture) "Fixture" else "General",
+                    style = MonoBadgeStyle.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (bindToTestFixture) LatencyMidFg else IndigoPrimary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+        if (autoParameterizedTerms.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(IndigoSoftContainer, RoundedCornerShape(12.dp))
+                    .padding(10.dp)
+                    .testTag("defitted_terms_box"),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = "Auto-generalized test fixture terms",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = IndigoPrimary,
+                )
+                autoParameterizedTerms.forEach { change ->
+                    Text(
+                        text = "• $change",
+                        style = MonoBadgeStyle,
+                        color = InkPrimary,
+                    )
+                }
+            }
+        }
+        if (droppedVariables.isNotEmpty() || variableRenames.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(LatencyMidBg, RoundedCornerShape(12.dp))
+                    .padding(10.dp)
+                    .testTag("variable_audit_box"),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(
+                    text = "Placeholder audit",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = LatencyMidFg,
+                )
+                variableRenames.forEach { rename ->
+                    Text(text = "• Renamed: $rename", style = MaterialTheme.typography.bodySmall, color = InkPrimary)
+                }
+                if (droppedVariables.isNotEmpty()) {
+                    Text(
+                        text = "• Removed from draft: ${droppedVariables.joinToString(", ") { "{{$it}}" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkPrimary,
+                    )
+                }
             }
         }
         if (addressedFindings.isNotEmpty()) {

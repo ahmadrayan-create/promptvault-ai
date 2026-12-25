@@ -76,9 +76,9 @@ class AiJudgeAndEnhancerTest {
             latestOutput = "Made some changes.",
             judgeCritique = findings,
         )
-        assertTrue(payload.contains("ORIGINAL PROMPT TEMPLATE:"))
+        assertTrue(payload.contains("ORIGINAL REUSABLE PROMPT TEMPLATE:"))
         assertTrue(payload.contains("Summarize this commit log."))
-        assertTrue(payload.contains("LATEST MODEL OUTPUT:"))
+        assertTrue(payload.contains("LATEST MODEL OUTPUT (diagnostic evidence only"))
         assertTrue(payload.contains("1. Specify JSON keys"))
         assertTrue(payload.contains("2. Reject empty input"))
 

@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.FilterAltOff
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +51,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,7 +84,6 @@ import com.example.ui.components.FilterPillChip
 import com.example.ui.components.FloatingCreateDock
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.GuestModeBadge
-import com.example.ui.components.GuestModeSyncBanner
 import com.example.ui.components.JudgeScoreBadge
 import com.example.ui.components.LatencyBadge
 import com.example.ui.components.OfflineStatusBanner
@@ -276,7 +278,45 @@ fun PromptLibraryScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (isGuestMode) {
-                                GuestModeBadge()
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    GuestModeBadge()
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(CircleShape)
+                                            .clickable(enabled = !isUpgradeBusy, onClick = onSignInToSyncClick)
+                                            .testTag("guest_header_sign_in_pill"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = IndigoPrimary,
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                if (isUpgradeBusy) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(12.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = Color.White,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "Sign in",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = Color.White,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 Text(
                                     text = stringResource(R.string.library_subtitle),
@@ -329,14 +369,6 @@ fun PromptLibraryScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-                        )
-                    }
-
-                    if (isGuestMode) {
-                        GuestModeSyncBanner(
-                            onSignInClick = onSignInToSyncClick,
-                            isBusy = isUpgradeBusy,
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
                         )
                     }
 
@@ -433,7 +465,7 @@ fun PromptLibraryScreen(
                                         start = 16.dp,
                                         end = 16.dp,
                                         top = 8.dp,
-                                        bottom = 112.dp,
+                                        bottom = 124.dp,
                                     ),
                                     verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
@@ -558,7 +590,7 @@ fun PromptLibraryScreen(
                                             start = 16.dp,
                                             end = 16.dp,
                                             top = 4.dp,
-                                            bottom = 112.dp,
+                                            bottom = 124.dp,
                                         ),
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
@@ -683,11 +715,12 @@ private fun PromptBentoCard(
             overflow = TextOverflow.Ellipsis,
         )
 
-        // Compact prompt snippet
+        // Compact word-safe prompt snippet (never cuts mid-word on typical widths)
         if (prompt.promptText.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
+            val snippet = remember(prompt.promptText) { wordSafePreview(prompt.promptText) }
             Text(
-                text = prompt.promptText,
+                text = snippet,
                 style = MaterialTheme.typography.bodySmall,
                 color = InkSecondary,
                 maxLines = 2,
@@ -704,7 +737,7 @@ private fun PromptBentoCard(
         HorizontalDivider(color = CardHairline.copy(alpha = 0.7f))
         Spacer(modifier = Modifier.height(4.dp))
 
-        // Action row (every interactive control >= 48dp touch target)
+        // Action row (every interactive control >= 48dp touch target, clear spacing & labels)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -712,28 +745,42 @@ private fun PromptBentoCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                IconButton(
+                TextButton(
                     onClick = onEditClick,
                     enabled = !isDeleting,
-                    modifier = Modifier.testTag("edit_prompt_${prompt.id}"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = InkSecondary),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("edit_prompt_${prompt.id}"),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Edit,
                         contentDescription = stringResource(R.string.cd_edit_prompt),
-                        tint = InkSecondary,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Edit",
+                        style = MaterialTheme.typography.labelLarge,
                     )
                 }
-                IconButton(
+                TextButton(
                     onClick = onDeleteClick,
                     enabled = !isDeleting,
-                    modifier = Modifier.testTag("delete_prompt_${prompt.id}"),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error.copy(alpha = 0.9f),
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("delete_prompt_${prompt.id}"),
                 ) {
                     if (isDeleting) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -741,8 +788,12 @@ private fun PromptBentoCard(
                         Icon(
                             imageVector = Icons.Outlined.Delete,
                             contentDescription = stringResource(R.string.cd_delete_prompt),
-                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Delete",
+                            style = MaterialTheme.typography.labelLarge,
                         )
                     }
                 }
@@ -859,4 +910,13 @@ private fun EmptyStateCard(
             }
         }
     }
+}
+
+private fun wordSafePreview(raw: String, maxChars: Int = 92): String {
+    val normalized = raw.replace(Regex("\\s+"), " ").trim()
+    if (normalized.length <= maxChars) return normalized
+    val slice = normalized.substring(0, maxChars)
+    val lastSpace = slice.lastIndexOf(' ')
+    val cut = if (lastSpace > maxChars / 2) slice.substring(0, lastSpace) else slice
+    return cut.trimEnd(',', ';', ':', '.', '-', '—') + "…"
 }
