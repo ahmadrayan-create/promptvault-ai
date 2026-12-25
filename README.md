@@ -67,6 +67,47 @@ app/src/main/java/com/example/
 
 ---
 
+## System & Architecture Diagrams
+
+> **Grounding & Repo Notes:**
+> - **Authoritative overrides:** Where diagram labels reference the original CS-281 PDF draft (Flutter/Dart, Email/Password, direct REST + client API key, default Firestore DB), [`SPEC_ADDENDUM.md`](SPEC_ADDENDUM.md) supersedes it (native Kotlin + Jetpack Compose, Google Sign-In via Credential Manager, Firebase AI Logic + App Check, named Firestore database `R.string.firestore_database_id`, Soft Light Bento theme, and locked latency hex palette `#059669` / `#D97706` / `#DC2626`).
+> - **Firebase config (`app/google-services.json`):** Present in this workspace for local builds; if missing in a fresh external clone, provision/supply it locally (do not commit API keys, keystore passwords, or signing credentials).
+> - **Unverified live checks:** Runtime `gemini-3.5-flash-lite` failover against the active Spark/Blaze console plan badge and the six physical-device checks (Play Integrity release APK, live failover, airplane-mode/401–5xx matrix, `+10 min` clock skew, TalkBack walkthrough, and reduced-motion toggle) remain unverified pending [`MANUAL_VERIFICATION.md`](MANUAL_VERIFICATION.md).
+> - **Asset availability:** Diagrams **01–03** are stored as vector PDFs only (`01_dfd-level-0.png`–`03_system-architecture.png` are not present in this repository); diagrams **04–08** are embedded below from `docs/diagrams/png/`.
+
+### Vector PDF Downloads (`docs/diagrams/pdf/`)
+
+| # | Diagram | Vector PDF | Notes |
+| :--- | :--- | :--- | :--- |
+| **01** | Context Diagram (DFD Level 0) | [`01_dfd-level-0.pdf`](docs/diagrams/pdf/01_dfd-level-0.pdf) | System boundary, external entities, and PDF-vs-repo override callout (PDF only; PNG export absent). |
+| **02** | Functional Decomposition & Data Flow (DFD Level 1) | [`02_dfd-level-1.pdf`](docs/diagrams/pdf/02_dfd-level-1.pdf) | Six processes across `D1` Firestore, `D2` Room v2, and `D3` SharedPreferences (PDF only; PNG export absent). |
+| **03** | Layered System Architecture & Package Map | [`03_system-architecture.pdf`](docs/diagrams/pdf/03_system-architecture.pdf) | Verified 26-file Kotlin package layout across UI, domain models, repositories, and infra (PDF only; PNG export absent). |
+| **04** | Auth, Session Isolation & Firestore Rules v2 | [`04_auth-firestore-isolation.pdf`](docs/diagrams/pdf/04_auth-firestore-isolation.pdf) | Dual `auth:${uid}` / `guest:local` isolation, Guest upgrade flow, and 3 mutually exclusive rule update masks. |
+
+### Architecture & Pipeline Diagrams (`docs/diagrams/png/`)
+
+#### 04 — Auth, Session Isolation & Firestore Rules v2
+![Auth, Session Isolation, and Firestore Rules v2 Flow](docs/diagrams/png/04_auth-firestore-isolation.png)
+*Figure 4: `SessionCoordinatorViewModel` / `SessionScopeHolder` reset (`key(sessionKey)`), Guest vs. Google Sign-In upgrade gating (`GuestUpgradeDialog`: Cancel / Discard / Import), and server-side `firestore.rules` v2 validation with three mutually exclusive update masks (`isEditPromptAction()`, `isSaveSnapshotAction()`, `isSaveJudgeAction()`). Also available as [`04_auth-firestore-isolation.pdf`](docs/diagrams/pdf/04_auth-firestore-isolation.pdf).*
+
+#### 05 — Streaming Evaluation, Failover & Atomic Snapshot Sequence
+![Streaming Evaluation, Model Failover, and Atomic Snapshot Sequence](docs/diagrams/png/05_eval-atomic-snapshot-sequence.png)
+*Figure 5: Rapid-tap coalescing (`RequestCoalescer`), `ConnectivityMonitor` pre-flight check, `gemini-4-hydrogen` (`25s`) → `600ms` backoff → `gemini-3.5-flash-lite` (`30s`) failover, fail-fast `400/401/403` handling, and transactional `saveSnapshot()` (`PromptNotFoundException` delete-race guard). Live failover billing remains pending verification in [`MANUAL_VERIFICATION.md`](MANUAL_VERIFICATION.md).*
+
+#### 06 — Four-Screen Navigation & UI State Machine
+![Four-Screen Navigation Graph and Guest/Auth UI State Transitions](docs/diagrams/png/06_screen-state-navigation.png)
+*Figure 6: Strict four-screen `VaultRoute` graph (`AuthGateScreen`, `PromptLibraryScreen`, `PromptFormScreen`, `TestBenchScreen`) across authenticated (`VaultShell`) and isolated `guest:local` sessions, including loading skeletons, empty-state splits, and `GuestUpgradeDialog` transitions.*
+
+#### 07 — Cloud Firestore vs. Local Room v2 Data Schema
+![Cloud Firestore Document Contract vs. Local Room v2 Schema](docs/diagrams/png/07_data-model-schema-isolation.png)
+*Figure 7: Side-by-side schema mapping for Cloud Firestore `prompts`, local Room v2 `guest_prompts` (`MIGRATION_1_2`), and `SharedPreferences` (`guest_seeded_v1`). Note: relationship labels in the original exported PNG slightly clip against the table borders; authoritative field rules live in [`SPEC_ADDENDUM.md`](SPEC_ADDENDUM.md) and [`firestore.rules`](firestore.rules).*
+
+#### 08 — Idea-to-Prompt Synthesizer, AI Judge & Anti-Overfit Enhancer Pipelines
+![Idea-to-Prompt Synthesizer, AI Judge, and Anti-Overfit Critique Enhancer Pipelines](docs/diagrams/png/08_ai-judge-enhancer-synthesis-pipeline.png)
+*Figure 8: Three post-PDF AI workflows — **Lane A:** Idea-to-Prompt Synthesizer (`IdeaSynthesisPolicy`, live JSON or local deterministic fallback), **Lane B:** AI Judge Scoring (`AiJudgePolicy` → isolated `isSaveJudgeAction()`), and **Lane C:** Anti-Overfit Critique Enhancer (`EPHEMERAL_TEST_FIXTURE` sentinel, fixture-binding off by default, always saved as a new draft via `editingPromptId = null`).*
+
+---
+
 ## Accessibility & Guarded Motion
 
 - **TalkBack semantics:** Rating slider announces `"${rating} out of 5"` via `stateDescription`; filter chips announce selected state; icon actions and avatars carry explicit content descriptions.
