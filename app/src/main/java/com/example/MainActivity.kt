@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.model.PromptEnhancementPrefill
 import com.example.data.model.PromptItem
 import com.example.data.network.ConnectivityMonitor
 import com.example.data.network.GeminiEvalService
@@ -59,7 +60,12 @@ import kotlinx.coroutines.launch
 
 private sealed interface VaultRoute {
     data object Library : VaultRoute
-    data class Form(val prompt: PromptItem? = null, val sessionKey: String = "new") : VaultRoute
+    data class Form(
+        val prompt: PromptItem? = null,
+        val sessionKey: String = "new",
+        val enhancementPrefill: PromptEnhancementPrefill? = null,
+        val openIdeaDraft: Boolean = false,
+    ) : VaultRoute
     data class TestBench(val prompt: PromptItem, val sessionKey: String = prompt.id) : VaultRoute
 }
 
@@ -443,6 +449,24 @@ private class VaultNavigationViewModel : ViewModel() {
         activeRoute = VaultRoute.Form(prompt = prompt, sessionKey = "edit_${prompt.id}_$sessionCounter")
     }
 
+    fun openEnhancedVersionForm(prefill: PromptEnhancementPrefill) {
+        sessionCounter += 1
+        activeRoute = VaultRoute.Form(
+            prompt = null,
+            sessionKey = "enhance_${prefill.sourcePrompt.id}_$sessionCounter",
+            enhancementPrefill = prefill,
+        )
+    }
+
+    fun openIdeaDraftForm() {
+        sessionCounter += 1
+        activeRoute = VaultRoute.Form(
+            prompt = null,
+            sessionKey = "idea_$sessionCounter",
+            openIdeaDraft = true,
+        )
+    }
+
     fun openTestBench(prompt: PromptItem) {
         sessionCounter += 1
         activeRoute = VaultRoute.TestBench(prompt = prompt, sessionKey = "test_${prompt.id}_$sessionCounter")
@@ -532,7 +556,16 @@ private fun VaultShell(
                 val formViewModel: PromptFormViewModel = viewModel(
                     key = "form_${sessionKey}_${activeRoute.sessionKey}",
                     factory = viewModelFactory {
-                        initializer { PromptFormViewModel(repository, activeRoute.prompt, sessionScopeHolder) }
+                        initializer {
+                            PromptFormViewModel(
+                                repository = repository,
+                                initialPrompt = activeRoute.prompt,
+                                sessionScopeHolder = sessionScopeHolder,
+                                enhancementPrefill = activeRoute.enhancementPrefill,
+                                evalService = evalService,
+                                openIdeaDraftExpanded = activeRoute.openIdeaDraft,
+                            )
+                        }
                     },
                 )
                 PromptFormScreen(
@@ -549,6 +582,8 @@ private fun VaultShell(
                         navViewModel.openLibrary()
                         showMessage(msg)
                     },
+                    onReauthRequired = onSignOut,
+                    onSignInRequested = onSignInToSync,
                     onShowMessage = ::showMessage,
                 )
             }
@@ -570,6 +605,8 @@ private fun VaultShell(
                     snackbarHostState = snackbarHostState,
                     onNavigateBack = navViewModel::openLibrary,
                     onSignInToRunClick = onSignInToSync,
+                    onOpenEnhancedDraft = navViewModel::openEnhancedVersionForm,
+                    onNewFromIdeaClick = navViewModel::openIdeaDraftForm,
                     onPromptDeleted = { msg ->
                         navViewModel.openLibrary()
                         showMessage(msg)

@@ -9,15 +9,21 @@ A native Android (**Kotlin + Jetpack Compose, Material 3**) prompt engineering a
 ## Key Features
 
 - **Auth Gate (`AuthGateScreen`)**: Google Sign-In via Jetpack Credential Manager (`GetSignInWithGoogleOption` + silent `GetGoogleIdOption`), inline error card plus `SnackbarHost`, and an isolated local-only **Guest Mode** (`Room`) that gates live AI runs behind sign-in.
-- **Prompt Library (`PromptLibraryScreen`)**: Real-time Firestore snapshot stream (`whereEqualTo("userId", uid)`), circular Google `UserAvatar` (Coil with initial fallback), persistent `OfflineStatusBanner`, search by title/version notes, category filter chips (`All`, `Coding`, `System`, `Marketing`, plus `Uncategorized` fallback for out-of-enum docs), edit/test/delete actions with mandatory `AlertDialog` confirmation, and distinct empty states (`"Create your first prompt"` with zero prompts; **only** `"Reset Filter"` on filtered zero matches).
-- **Create / Edit Form (`PromptFormScreen`)**: Validated trimmed title (`3–80` chars), category selector, multiline prompt body, optional version notes (`<= 500` chars), `1.0–5.0` rating slider (`0.5` steps) with TalkBack `stateDescription`, stale-doc existence guard, and double-tap save lock.
-- **Evaluation & Test Bench (`TestBenchScreen`)**: Collapsible read-only template preview, optional test input, `RequestCoalescer`-guarded streaming Gemini evaluation (`25s` primary / `30s` hard ceiling), monotonic `SystemClock.elapsedRealtime()` latency badge with live color sweep (`Fast` `<1000ms` `#059669`, `Moderate` `1000–2500ms` `#D97706`, `Slow` `>2500ms` `#DC2626`), 3-way error matrix (offline banner, `401`/`403` re-auth with zero retry/failover, `429`/`5xx`/timeout `Retry`), selectable output viewer, and transactional **Save Snapshot** (`.update()` + `FieldValue.serverTimestamp()` + delete-race guard).
+- **Prompt Library (`PromptLibraryScreen`)**: Real-time Firestore snapshot stream (`whereEqualTo("userId", uid)`), circular Google `UserAvatar` (Coil with initial fallback), persistent `OfflineStatusBanner`, search by title/version notes, category filter chips (`All`, `Coding`, `System`, `Marketing`, plus `Uncategorized` fallback for out-of-enum docs), manual rating + compact **AI Judge** badge (when evaluated), edit/test/delete actions with mandatory `AlertDialog` confirmation, and distinct empty states (`"Create your first prompt"` with zero prompts; **only** `"Reset Filter"` on filtered zero matches).
+- **Create / Edit Form (`PromptFormScreen`)**: Collapsible **Draft from Idea** synthesizer card (optional persona & output-format chips, `RequestCoalescer`-guarded live Gemini JSON synthesis or local deterministic fallback in Guest Mode), inline **Assumptions made** & live `{{placeholder}}` chips, non-blocking completeness hints, validated trimmed title (`3–80` chars), category selector, multiline prompt body, optional version notes (`<= 500` chars), `1.0–5.0` **Manual Rating** slider (`0.5` steps) with TalkBack `stateDescription`, stale-doc existence guard, **Enhance from Critique** button (when critique exists), and **Save as New Version** draft mode preserving the original template untouched.
+- **Evaluation & Test Bench (`TestBenchScreen`)**: Collapsible read-only template preview with quick **New from Idea** action, optional test input, `RequestCoalescer`-guarded streaming Gemini evaluation (`25s` primary / `30s` hard ceiling), monotonic `SystemClock.elapsedRealtime()` latency badge with live color sweep (`Fast` `<1000ms` `#059669`, `Moderate` `1000–2500ms` `#D97706`, `Slow` `>2500ms` `#DC2626`), 3-way error matrix, selectable output viewer, atomic **Save Snapshot**, plus **Rate with AI Judge** (separate nullable `judgeScore`/`judgeVerdict`/`judgeCritique`/`judgeLatencyMs`/`judgeModel`, never overwriting manual `rating`) and **Enhance from Critique** (opens `PromptFormScreen` as a new version).
+
+### Manual Rating vs. AI Judge Score vs. Versioned Enhancement & Idea Synthesizer
+- **Manual Rating (`rating`)**: Human-authored template quality score (`1.0–5.0`, step `0.5`) controlled solely on `PromptFormScreen`; AI calls never modify it.
+- **AI Judge Score (`judgeScore`, `judgeVerdict`, `judgeCritique`)**: Independent structured-JSON rubric rating over `(promptText, testInput, modelOutput)` written via its own isolated Firestore write path (`isSaveJudgeAction()`) and Room update query.
+- **Versioned Enhancement**: Critique-driven rewrite opens `PromptFormScreen` with `editingPromptId = null` (**Save as New Version**) and a rationale summary of addressed findings—never silently overwriting the original prompt.
+- **Idea-to-Prompt Synthesizer**: Turns rough notes into an editable draft (`editingPromptId = null`) via Firebase AI Logic `Schema.obj` (with deterministic local fallback for Guest Mode or malformed JSON), extracting `{{variables}}` and assumptions without changing `firestore.rules`, Room `MIGRATION_1_2`, or auto-saving.
 
 > Deferred enhancements (`#17` prompt wording diff and `#18` rolling latency sparkline) are intentionally excluded pending CS-281 instructor sign-off — see [`SPEC_ADDENDUM.md`](SPEC_ADDENDUM.md#5-deferred-enhancements-requires-cs-281-instructor-approval).
 
 ---
 
-## Verified Package Structure (`app/src/main/java` — 22 Kotlin files)
+## Verified Package Structure (`app/src/main/java` — 26 Kotlin files)
 
 ```text
 app/src/main/java/com/example/
@@ -26,6 +32,8 @@ app/src/main/java/com/example/
 │   ├── local/
 │   │   └── GuestPromptDatabase.kt
 │   ├── model/
+│   │   ├── IdeaSynthesisModels.kt
+│   │   ├── JudgeModels.kt
 │   │   └── PromptModels.kt
 │   ├── network/
 │   │   ├── AppCheckInitializer.kt
@@ -41,6 +49,8 @@ app/src/main/java/com/example/
 └── ui/
     ├── components/
     │   ├── GuestUpgradeDialog.kt
+    │   ├── IdeaSynthesizerComponents.kt
+    │   ├── JudgeComponents.kt
     │   └── PromptVaultComponents.kt
     ├── screens/
     │   ├── AuthGateScreen.kt
@@ -78,7 +88,7 @@ app/src/main/java/com/example/
 4. **Security rules (`firestore.rules`)**:
    - Require `request.auth != null`, `userId == request.auth.uid`, and immutable `userId` on update.
    - Validate trimmed `title` (`3..80` chars), `category` in `["Coding", "System", "Marketing"]`, non-empty trimmed `promptText`, `rating` in `1.0..5.0` (`0.5` step), and `updatedAt <= request.time`.
-   - Isolate write paths: edit updates forbid `lastOutput`/`lastLatencyMs`; snapshot updates permit only `lastOutput`, `lastLatencyMs`, and `updatedAt`.
+   - Isolate three write paths: edit updates forbid snapshot and judge fields; snapshot updates permit only `lastOutput`, `lastLatencyMs`, and `updatedAt`; judge updates (`isSaveJudgeAction()`) permit only `judgeScore`, `judgeVerdict`, `judgeCritique`, `judgeLatencyMs`, `judgeModel`, and `updatedAt`.
 
 ---
 

@@ -38,10 +38,32 @@
           "type": "integer",
           "description": "Optional wall-clock duration in milliseconds for the saved snapshot; omitted when null."
         },
+        "judgeScore": {
+          "type": "number",
+          "description": "Optional AI Judge score from 1.0 to 5.0 in 0.5 increments; stored separately from manual rating."
+        },
+        "judgeVerdict": {
+          "type": "string",
+          "enum": ["Pass", "Needs Work", "Fail"],
+          "description": "Optional AI Judge short status label."
+        },
+        "judgeCritique": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional concise actionable critique findings from the AI Judge (max 6 items)."
+        },
+        "judgeLatencyMs": {
+          "type": "integer",
+          "description": "Optional monotonic round-trip duration in milliseconds for the AI Judge evaluation."
+        },
+        "judgeModel": {
+          "type": "string",
+          "description": "Optional Gemini model name that generated the AI Judge rating."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server-generated timestamp written via FieldValue.serverTimestamp() on Create, Edit, and Save Snapshot."
+          "description": "Server-generated timestamp written via FieldValue.serverTimestamp() on Create, Edit, Save Snapshot, and Save Judge Evaluation."
         }
       },
       "required": ["userId", "title", "category", "promptText", "rating", "updatedAt"]

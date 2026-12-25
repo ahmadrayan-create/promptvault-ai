@@ -4,13 +4,21 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.example.BuildConfig
+import com.example.data.model.AiJudgePolicy
+import com.example.data.model.EnhancementDraft
 import com.example.data.model.EvalCompletion
 import com.example.data.model.EvalErrorCategory
+import com.example.data.model.IdeaSynthesisPolicy
+import com.example.data.model.JudgeEvaluation
+import com.example.data.model.SynthesisOutputFormat
+import com.example.data.model.SynthesisPersona
+import com.example.data.model.SynthesizedPromptDraft
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
@@ -228,6 +236,81 @@ class GeminiEvalService(
         createModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL)
     }
 
+    private val judgeResponseSchema: Schema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "score" to Schema.double(description = "Overall score from 1.0 to 5.0 in 0.5 increments"),
+                "verdict" to Schema.enumeration(
+                    values = listOf("Pass", "Needs Work", "Fail"),
+                    description = "Short status verdict",
+                ),
+                "findings" to Schema.array(
+                    items = Schema.string(description = "One concise actionable critique finding"),
+                    description = "1 to 5 critical findings explaining concrete gaps",
+                ),
+            ),
+        )
+    }
+
+    private val enhanceResponseSchema: Schema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "revisedPromptText" to Schema.string(description = "Complete revised prompt template addressing all findings"),
+                "suggestedVersionNotes" to Schema.string(description = "Short revision note summarizing the changes"),
+                "addressedFindings" to Schema.array(
+                    items = Schema.string(description = "Brief note showing how a finding was resolved"),
+                    description = "List mapping critique points to applied fixes",
+                ),
+            ),
+        )
+    }
+
+    private val primaryJudgeModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, judgeResponseSchema)
+    }
+
+    private val fallbackJudgeModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, judgeResponseSchema)
+    }
+
+    private val primaryEnhanceModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, enhanceResponseSchema)
+    }
+
+    private val fallbackEnhanceModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, enhanceResponseSchema)
+    }
+
+    private val synthesisResponseSchema: Schema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "suggestedTitle" to Schema.string(description = "Concise prompt title strictly 3 to 80 characters"),
+                "suggestedCategory" to Schema.enumeration(
+                    values = listOf("Coding", "System", "Marketing"),
+                    description = "Locked category enum value",
+                ),
+                "suggestedPromptText" to Schema.string(description = "Complete structured prompt template"),
+                "suggestedVersionNotes" to Schema.string(description = "Short revision note such as v1.0 · synthesized from idea"),
+                "detectedVariables" to Schema.array(
+                    items = Schema.string(description = "Placeholder variable name without braces"),
+                    description = "Dynamic {{placeholder}} variable names used in the template",
+                ),
+                "assumptions" to Schema.array(
+                    items = Schema.string(description = "Short note on an ambiguity resolved"),
+                    description = "Brief list of assumptions made while drafting",
+                ),
+            ),
+        )
+    }
+
+    private val primarySynthesisModel by lazy {
+        createStructuredModel(PRIMARY_MODEL, ThinkingLevel.LOW, synthesisResponseSchema)
+    }
+
+    private val fallbackSynthesisModel by lazy {
+        createStructuredModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, synthesisResponseSchema)
+    }
+
     private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
@@ -237,6 +320,22 @@ class GeminiEvalService(
                 }
             },
         )
+
+    private fun createStructuredModel(
+        modelName: String,
+        level: ThinkingLevel,
+        schema: Schema,
+    ): GenerativeModel = Firebase.ai.generativeModel(
+        modelName = modelName,
+        generationConfig = generationConfig {
+            responseMimeType = "application/json"
+            responseSchema = schema
+            maxOutputTokens = 4096
+            thinkingConfig = thinkingConfig {
+                thinkingLevel = level
+            }
+        },
+    )
 
     private fun hasNetworkConnection(): Boolean {
         val appContext = context?.applicationContext ?: return true
@@ -315,6 +414,157 @@ class GeminiEvalService(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Gemini evaluation failed", e)
+            throw GeminiFailoverPolicy.mapToUserError(e)
+        }
+    }
+
+    /**
+     * Runs a structured JSON AI Judge rubric evaluation over `(promptText, testInput, modelOutput)`.
+     * Streams JSON chunks into a buffer before parsing with safe fallback so malformed output never crashes UI.
+     */
+    suspend fun runJudgeEvaluation(
+        promptText: String,
+        testInput: String,
+        modelOutput: String,
+        sessionGuard: () -> Boolean = { true },
+        onFallback: (fallbackModelName: String) -> Unit = {},
+    ): JudgeEvaluation {
+        val payload = AiJudgePolicy.buildJudgeRubricPayload(promptText, testInput, modelOutput)
+        val (rawJson, latencyMs, modelName) = executeStructuredCall(
+            payload = payload,
+            primary = primaryJudgeModel,
+            fallback = fallbackJudgeModel,
+            sessionGuard = sessionGuard,
+            onFallback = onFallback,
+            logLabel = "AI Judge",
+        )
+        return AiJudgePolicy.parseJudgeResponse(
+            rawText = rawJson,
+            latencyMs = latencyMs,
+            modelUsed = modelName,
+        )
+    }
+
+    /**
+     * Rewrites a prompt template around the AI Judge's critical findings, returning a draft
+     * intended to be saved as a **New Version** (never silently overwriting the original).
+     */
+    suspend fun runPromptEnhancement(
+        promptText: String,
+        latestOutput: String?,
+        judgeCritique: List<String>,
+        sessionGuard: () -> Boolean = { true },
+        onFallback: (fallbackModelName: String) -> Unit = {},
+    ): EnhancementDraft {
+        val cleanCritique = AiJudgePolicy.sanitizeCritique(judgeCritique)
+        val payload = AiJudgePolicy.buildEnhancementPayload(promptText, latestOutput, cleanCritique)
+        val (rawJson, latencyMs, modelName) = executeStructuredCall(
+            payload = payload,
+            primary = primaryEnhanceModel,
+            fallback = fallbackEnhanceModel,
+            sessionGuard = sessionGuard,
+            onFallback = onFallback,
+            logLabel = "Prompt Enhancer",
+        )
+        return AiJudgePolicy.parseEnhancementResponse(
+            rawText = rawJson,
+            originalPromptText = promptText,
+            originalCritique = cleanCritique,
+            latencyMs = latencyMs,
+            modelUsed = modelName,
+        )
+    }
+
+    /**
+     * Synthesizes a structured, vault-ready prompt draft from a rough user idea.
+     * Reuses `runWithFallback`, `HARD_CEILING_TIMEOUT_MS`, `sessionGuard`, and 3-way error taxonomy.
+     * Falls back cleanly to `IdeaSynthesisPolicy.buildDeterministicFallback` if JSON is malformed.
+     */
+    suspend fun runIdeaSynthesis(
+        rawIdea: String,
+        persona: SynthesisPersona?,
+        outputFormat: SynthesisOutputFormat?,
+        sessionGuard: () -> Boolean = { true },
+        onFallback: (fallbackModelName: String) -> Unit = {},
+    ): SynthesizedPromptDraft {
+        val payload = IdeaSynthesisPolicy.buildSynthesisPayload(rawIdea, persona, outputFormat)
+        val (rawJson, _, modelName) = executeStructuredCall(
+            payload = payload,
+            primary = primarySynthesisModel,
+            fallback = fallbackSynthesisModel,
+            sessionGuard = sessionGuard,
+            onFallback = onFallback,
+            logLabel = "Idea Synthesizer",
+        )
+        return IdeaSynthesisPolicy.parseSynthesisResponse(
+            rawText = rawJson,
+            rawIdea = rawIdea,
+            persona = persona,
+            outputFormat = outputFormat,
+            modelUsed = modelName,
+        )
+    }
+
+    private suspend fun executeStructuredCall(
+        payload: String,
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        sessionGuard: () -> Boolean,
+        onFallback: (String) -> Unit,
+        logLabel: String,
+    ): Triple<String, Int, String> {
+        if (!hasNetworkConnection()) {
+            throw GeminiEvalException(
+                message = OFFLINE_ERROR_MESSAGE,
+                isOffline = true,
+                category = EvalErrorCategory.OFFLINE,
+                canRetry = true,
+            )
+        }
+        val overallStartMs = SystemClock.elapsedRealtime()
+        return try {
+            val (text, modelName) = withTimeout(HARD_CEILING_TIMEOUT_MS) {
+                runWithFallback(
+                    startMs = overallStartMs,
+                    primaryBlock = {
+                        streamModel(
+                            model = primary,
+                            modelName = PRIMARY_MODEL,
+                            payload = payload,
+                            startMs = overallStartMs,
+                            sessionGuard = sessionGuard,
+                            onChunk = { _, _ -> },
+                        )
+                    },
+                    fallbackBlock = {
+                        streamModel(
+                            model = fallback,
+                            modelName = FALLBACK_MODEL,
+                            payload = payload,
+                            startMs = overallStartMs,
+                            sessionGuard = sessionGuard,
+                            onChunk = { _, _ -> },
+                        )
+                    },
+                    onFallback = {
+                        if (sessionGuard()) onFallback(FALLBACK_MODEL)
+                    },
+                )
+            }
+            if (!sessionGuard()) {
+                throw CancellationException("Session switched before $logLabel completed.")
+            }
+            val totalLatency = (SystemClock.elapsedRealtime() - overallStartMs).toInt().coerceAtLeast(1)
+            Triple(text, totalLatency, modelName)
+        } catch (e: GeminiEvalException) {
+            throw e
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "$logLabel hit timeout ceiling", e)
+            throw GeminiFailoverPolicy.mapToUserError(e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "$logLabel failed", e)
             throw GeminiFailoverPolicy.mapToUserError(e)
         }
     }

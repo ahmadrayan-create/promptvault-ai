@@ -74,6 +74,12 @@ data class PromptItem(
     val lastLatencyMs: Int? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val originalCategory: String? = null,
+    // Separate AI Judge evaluation fields — NEVER overwrite human-authored `rating`.
+    val judgeScore: Double? = null,
+    val judgeVerdict: String? = null,
+    val judgeCritique: List<String> = emptyList(),
+    val judgeLatencyMs: Int? = null,
+    val judgeModel: String? = null,
 ) {
     val isUncategorized: Boolean
         get() = !originalCategory.isNullOrBlank() && PromptCategory.fromRawExact(originalCategory) == null
@@ -157,6 +163,21 @@ fun mapRawPromptFields(
     }
     val rawOutput = fields["lastOutput"] as? String
     val rawLatency = (fields["lastLatencyMs"] as? Number)?.toInt()?.takeIf { it >= 0 }
+    val rawJudgeScore = when (val value = fields["judgeScore"]) {
+        is Number -> PromptItem.clampRatingToHalfStep(value.toDouble())
+        is String -> value.toDoubleOrNull()?.let { PromptItem.clampRatingToHalfStep(it) }
+        else -> null
+    }
+    val rawJudgeVerdict = (fields["judgeVerdict"] as? String)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { JudgeVerdict.fromRaw(it, rawJudgeScore).label }
+    val rawJudgeCritique = AiJudgePolicy.sanitizeCritique(fields["judgeCritique"] as? List<*>)
+    val rawJudgeLatency = (fields["judgeLatencyMs"] as? Number)?.toInt()?.takeIf { it >= 0 }
+    val rawJudgeModel = (fields["judgeModel"] as? String)
+        ?.trim()
+        ?.take(AiJudgePolicy.MAX_MODEL_NAME_LEN)
+        ?.takeIf { it.isNotEmpty() }
 
     return PromptItem(
         id = id,
@@ -170,6 +191,11 @@ fun mapRawPromptFields(
         lastLatencyMs = rawLatency,
         updatedAt = updatedAt,
         originalCategory = rawCategoryStr,
+        judgeScore = rawJudgeScore,
+        judgeVerdict = rawJudgeVerdict,
+        judgeCritique = rawJudgeCritique,
+        judgeLatencyMs = rawJudgeLatency,
+        judgeModel = rawJudgeModel,
     )
 }
 

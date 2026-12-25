@@ -73,6 +73,8 @@ import androidx.compose.runtime.LaunchedEffect
 import com.example.R
 import com.example.data.model.EvalErrorCategory
 import com.example.data.model.EvalRunState
+import com.example.data.model.JudgeRunState
+import com.example.data.model.PromptEnhancementPrefill
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptNotFoundException
 import com.example.data.network.GeminiEvalException
@@ -85,6 +87,7 @@ import com.example.ui.components.AtmosphericBackground
 import com.example.ui.components.CategoryBadge
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.GuestModeBadge
+import com.example.ui.components.JudgeCritiqueCard
 import com.example.ui.components.LatencyBadge
 import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.RatingBadge
@@ -115,6 +118,14 @@ data class TestBenchUiState(
     val hasUnsavedSnapshot: Boolean = false,
     val lastModelUsed: String? = null,
     val isSavingSnapshot: Boolean = false,
+    // Separate AI Judge state — never overwrites manual `prompt.rating`.
+    val judgeState: JudgeRunState = JudgeRunState.Idle,
+    val displayedJudgeScore: Double? = prompt.judgeScore,
+    val displayedJudgeVerdict: String? = prompt.judgeVerdict,
+    val displayedJudgeCritique: List<String> = prompt.judgeCritique,
+    val displayedJudgeLatencyMs: Int? = prompt.judgeLatencyMs,
+    val displayedJudgeModel: String? = prompt.judgeModel,
+    val isEnhancing: Boolean = false,
 )
 
 class TestBenchViewModel(
@@ -127,13 +138,18 @@ class TestBenchViewModel(
     val isGuestMode: Boolean get() = repository.isLocalOnly || evalService == null
     private val activeScope = sessionScopeHolder?.scope ?: viewModelScope
     private val requestCoalescer = RequestCoalescer()
+    private val judgeCoalescer = RequestCoalescer()
+    private val enhanceCoalescer = RequestCoalescer()
 
     private val _uiState = MutableStateFlow(TestBenchUiState(prompt = initialPrompt))
     val uiState: StateFlow<TestBenchUiState> = _uiState.asStateFlow()
 
-    // Rotation-safe hoisted in-flight lock paired with RequestCoalescer idempotency token.
+    // Rotation-safe hoisted in-flight locks paired with RequestCoalescer idempotency tokens.
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _isJudging = MutableStateFlow(false)
+    val isJudging: StateFlow<Boolean> = _isJudging.asStateFlow()
 
     private val _missingPromptMessage = MutableStateFlow<String?>(null)
     val missingPromptMessage: StateFlow<String?> = _missingPromptMessage.asStateFlow()
@@ -318,6 +334,181 @@ class TestBenchViewModel(
             }
         }
     }
+
+    /**
+     * Runs structured AI Judge rubric evaluation over `(promptText, testInput, displayedOutput)`
+     * and persists ONLY judge fields (never overwrites human-authored `rating` or snapshot).
+     */
+    fun rateWithAiJudge(
+        onMessage: (String) -> Unit,
+        onReauthRequired: () -> Unit = {},
+    ) {
+        val service = evalService
+        if (service == null || repository.isLocalOnly) {
+            onMessage("Sign in with Google to run AI Judge ratings and critique-driven prompt enhancements.")
+            return
+        }
+        val current = _uiState.value
+        val output = current.displayedOutput?.takeIf { it.isNotBlank() }
+        if (output == null) {
+            onMessage("Run the prompt first before rating with AI Judge.")
+            return
+        }
+        val token = judgeCoalescer.tryAcquire() ?: return
+        _isJudging.value = true
+        _uiState.update { it.copy(judgeState = JudgeRunState.Running) }
+
+        activeScope.launch {
+            try {
+                val evaluation = service.runJudgeEvaluation(
+                    promptText = current.prompt.promptText,
+                    testInput = current.testInput,
+                    modelOutput = output,
+                    sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
+                    onFallback = { fallbackModel ->
+                        if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
+                            onMessage("AI Judge switched to $fallbackModel.")
+                        }
+                    },
+                )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+
+                // Persist judge metadata via isolated transaction; never overwrite manual rating.
+                val persistResult = repository.saveJudgeEvaluation(
+                    promptId = current.prompt.id,
+                    score = evaluation.score,
+                    verdict = evaluation.verdict,
+                    critique = evaluation.critique,
+                    latencyMs = evaluation.latencyMs,
+                    modelUsed = evaluation.modelUsed,
+                )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+
+                _uiState.update { state ->
+                    state.copy(
+                        judgeState = JudgeRunState.Success(evaluation),
+                        displayedJudgeScore = evaluation.score,
+                        displayedJudgeVerdict = evaluation.verdict,
+                        displayedJudgeCritique = evaluation.critique,
+                        displayedJudgeLatencyMs = evaluation.latencyMs,
+                        displayedJudgeModel = evaluation.modelUsed,
+                        prompt = state.prompt.copy(
+                            judgeScore = evaluation.score,
+                            judgeVerdict = evaluation.verdict,
+                            judgeCritique = evaluation.critique,
+                            judgeLatencyMs = evaluation.latencyMs,
+                            judgeModel = evaluation.modelUsed,
+                        ),
+                    )
+                }
+
+                persistResult.onSuccess {
+                    onMessage("AI Judge rated ${evaluation.score} · ${evaluation.verdict} (manual rating unchanged).")
+                }.onFailure { err ->
+                    if (err is PromptNotFoundException) {
+                        _missingPromptMessage.value = "This prompt no longer exists"
+                    } else {
+                        onMessage("Rated locally, but failed to save judge metadata.")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiEvalException) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                _uiState.update {
+                    it.copy(
+                        judgeState = JudgeRunState.Error(
+                            message = e.message,
+                            isOffline = e.isOffline,
+                            category = e.category,
+                            canRetry = e.canRetry,
+                            requiresReauth = e.requiresReauth,
+                        ),
+                    )
+                }
+                if (e.requiresReauth) onReauthRequired()
+                if (e.category != EvalErrorCategory.OFFLINE) onMessage(e.message)
+            } catch (_: Exception) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                val msg = "AI Judge failed. Please check connectivity and try again."
+                _uiState.update {
+                    it.copy(
+                        judgeState = JudgeRunState.Error(
+                            message = msg,
+                            category = EvalErrorCategory.UNKNOWN,
+                            canRetry = true,
+                        ),
+                    )
+                }
+                onMessage(msg)
+            } finally {
+                judgeCoalescer.release(token)
+                _isJudging.value = false
+            }
+        }
+    }
+
+    /**
+     * Generates a critique-driven revision draft and delivers it via [onDraftReady] so
+     * `PromptFormScreen` opens as a **Save as New Version** flow without clobbering the original.
+     */
+    fun enhanceFromCritique(
+        onDraftReady: (PromptEnhancementPrefill) -> Unit,
+        onMessage: (String) -> Unit,
+        onReauthRequired: () -> Unit = {},
+    ) {
+        val service = evalService
+        if (service == null || repository.isLocalOnly) {
+            onMessage("Sign in with Google to run AI Judge ratings and critique-driven prompt enhancements.")
+            return
+        }
+        val current = _uiState.value
+        val critique = current.displayedJudgeCritique
+        if (critique.isEmpty()) {
+            onMessage("Run AI Judge first to produce critique findings.")
+            return
+        }
+        val token = enhanceCoalescer.tryAcquire() ?: return
+        _uiState.update { it.copy(isEnhancing = true) }
+
+        activeScope.launch {
+            try {
+                val draft = service.runPromptEnhancement(
+                    promptText = current.prompt.promptText,
+                    latestOutput = current.displayedOutput,
+                    judgeCritique = critique,
+                    sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
+                    onFallback = { fallbackModel ->
+                        if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
+                            onMessage("Enhancer switched to $fallbackModel.")
+                        }
+                    },
+                )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                onDraftReady(
+                    PromptEnhancementPrefill(
+                        sourcePrompt = current.prompt,
+                        revisedPromptText = draft.revisedPromptText,
+                        suggestedVersionNotes = draft.suggestedVersionNotes,
+                        addressedFindings = draft.addressedFindings,
+                        originalCritique = critique,
+                    ),
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiEvalException) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                if (e.requiresReauth) onReauthRequired()
+                if (e.category != EvalErrorCategory.OFFLINE) onMessage(e.message)
+            } catch (_: Exception) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                onMessage("Could not generate enhancement draft. Please try again.")
+            } finally {
+                enhanceCoalescer.release(token)
+                _uiState.update { it.copy(isEnhancing = false) }
+            }
+        }
+    }
 }
 
 @Suppress("DEPRECATION")
@@ -330,12 +521,15 @@ fun TestBenchScreen(
     snackbarHostState: SnackbarHostState,
     onNavigateBack: () -> Unit,
     onSignInToRunClick: () -> Unit,
+    onOpenEnhancedDraft: (PromptEnhancementPrefill) -> Unit = {},
+    onNewFromIdeaClick: () -> Unit = {},
     onPromptDeleted: (String) -> Unit = { onNavigateBack() },
     onReauthRequired: () -> Unit = onSignInToRunClick,
     onShowMessage: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isRunning by viewModel.isRunning.collectAsStateWithLifecycle()
+    val isJudging by viewModel.isJudging.collectAsStateWithLifecycle()
     val missingPromptMessage by viewModel.missingPromptMessage.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     var previewExpanded by remember { mutableStateOf(true) }
@@ -480,18 +674,45 @@ fun TestBenchScreen(
                             }
                         }
                         AnimatedVisibility(visible = previewExpanded) {
-                            Box(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 6.dp)
-                                    .background(SubtleSurfaceTint, RoundedCornerShape(14.dp))
-                                    .padding(12.dp),
+                                    .padding(top = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                SelectionContainer {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(SubtleSurfaceTint, RoundedCornerShape(14.dp))
+                                        .padding(12.dp),
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = state.prompt.promptText,
+                                            style = MonoCodeStyle,
+                                            color = InkPrimary,
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onNewFromIdeaClick,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, CardHairline),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("test_bench_new_from_idea_button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = IndigoPrimary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = state.prompt.promptText,
-                                        style = MonoCodeStyle,
-                                        color = InkPrimary,
+                                        text = stringResource(R.string.new_from_idea),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = IndigoPrimary,
                                     )
                                 }
                             }
@@ -870,6 +1091,35 @@ fun TestBenchScreen(
                                 )
                             }
                         }
+                    }
+
+                    // AI Judge Rubric Card (separate from manual rating; gated in Guest Mode)
+                    val canRateWithJudge = !state.displayedOutput.isNullOrBlank() && !isRunning
+                    if (canRateWithJudge || state.displayedJudgeScore != null) {
+                        JudgeCritiqueCard(
+                            score = state.displayedJudgeScore,
+                            verdict = state.displayedJudgeVerdict,
+                            critique = state.displayedJudgeCritique,
+                            latencyMs = state.displayedJudgeLatencyMs,
+                            modelUsed = state.displayedJudgeModel,
+                            canRate = canRateWithJudge,
+                            isJudging = isJudging,
+                            isEnhancing = state.isEnhancing,
+                            isGuestMode = isGuestMode,
+                            onRateClick = {
+                                viewModel.rateWithAiJudge(
+                                    onMessage = onShowMessage,
+                                    onReauthRequired = onReauthRequired,
+                                )
+                            },
+                            onEnhanceClick = {
+                                viewModel.enhanceFromCritique(
+                                    onDraftReady = onOpenEnhancedDraft,
+                                    onMessage = onShowMessage,
+                                    onReauthRequired = onReauthRequired,
+                                )
+                            },
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(20.dp))

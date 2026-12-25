@@ -2,6 +2,8 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.data.model.AiJudgePolicy
+import com.example.data.model.JudgeVerdict
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptNotFoundException
@@ -71,6 +73,30 @@ object PromptPayloadBuilder {
     )
 
     /**
+     * AI Judge write-path payload: mutates ONLY judge fields + server timestamp.
+     * Never touches human-authored `rating`, wording, `lastOutput`, or `lastLatencyMs`.
+     */
+    fun buildJudgeUpdateMap(
+        score: Double,
+        verdict: String,
+        critique: List<String>,
+        latencyMs: Int,
+        modelUsed: String,
+    ): Map<String, Any> {
+        val safeScore = PromptItem.clampRatingToHalfStep(score)
+        val safeVerdict = JudgeVerdict.fromRaw(verdict, safeScore).label
+        val safeCritique = AiJudgePolicy.sanitizeCritique(critique)
+        return mapOf(
+            "judgeScore" to safeScore,
+            "judgeVerdict" to safeVerdict,
+            "judgeCritique" to safeCritique,
+            "judgeLatencyMs" to latencyMs.coerceIn(0, PromptItem.MAX_LATENCY_MS),
+            "judgeModel" to modelUsed.trim().take(AiJudgePolicy.MAX_MODEL_NAME_LEN),
+            "updatedAt" to FieldValue.serverTimestamp(),
+        )
+    }
+
+    /**
      * Pure transactional delete-race and ownership guard shared by production and JVM unit tests.
      * Aborts before invoking [applyUpdate] if the target document was deleted mid-flight.
      */
@@ -119,6 +145,37 @@ object PromptPayloadBuilder {
                 promptText = promptText,
                 versionNotes = versionNotes,
                 rating = rating,
+            ),
+        )
+    }
+
+    /**
+     * Pure transactional delete-race and ownership guard for AI Judge evaluations.
+     */
+    fun applyJudgeWithExistenceGuard(
+        exists: Boolean,
+        existingOwnerId: String?,
+        expectedUid: String,
+        score: Double,
+        verdict: String,
+        critique: List<String>,
+        latencyMs: Int,
+        modelUsed: String,
+        applyUpdate: (Map<String, Any>) -> Unit,
+    ) {
+        if (!exists) {
+            throw PromptNotFoundException("This prompt no longer exists")
+        }
+        if (existingOwnerId != null && existingOwnerId != expectedUid) {
+            throw SecurityException("Permission denied. Prompt belongs to another account.")
+        }
+        applyUpdate(
+            buildJudgeUpdateMap(
+                score = score,
+                verdict = verdict,
+                critique = critique,
+                latencyMs = latencyMs,
+                modelUsed = modelUsed,
             ),
         )
     }
@@ -297,6 +354,51 @@ class PromptRepository(private val db: FirebaseFirestore) : PromptDataSource {
                     expectedUid = uid,
                     output = output,
                     latencyMs = latencyMs,
+                    applyUpdate = { payload -> transaction.update(docRef, payload) },
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PromptNotFoundException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * AI Judge path (transactional atomic `.update()` — NEVER `.set()`):
+     * writes ONLY judge metadata + `FieldValue.serverTimestamp()`.
+     * Never overwrites human `rating`, prompt wording, `lastOutput`, or `lastLatencyMs`.
+     */
+    override suspend fun saveJudgeEvaluation(
+        promptId: String,
+        score: Double,
+        verdict: String,
+        critique: List<String>,
+        latencyMs: Int,
+        modelUsed: String,
+    ): Result<Unit> {
+        var docPath = "$PROMPTS_COLLECTION/$promptId"
+        return try {
+            val uid = requireUserId()
+            require(promptId.isNotBlank()) { "Prompt ID is missing." }
+
+            val docRef = db.collection(PROMPTS_COLLECTION).document(promptId)
+            docPath = docRef.path
+            db.runTransaction { transaction ->
+                val snapshot = transaction.get(docRef)
+                PromptPayloadBuilder.applyJudgeWithExistenceGuard(
+                    exists = snapshot.exists(),
+                    existingOwnerId = snapshot.getString("userId"),
+                    expectedUid = uid,
+                    score = score,
+                    verdict = verdict,
+                    critique = critique,
+                    latencyMs = latencyMs,
+                    modelUsed = modelUsed,
                     applyUpdate = { payload -> transaction.update(docRef, payload) },
                 )
             }.await()

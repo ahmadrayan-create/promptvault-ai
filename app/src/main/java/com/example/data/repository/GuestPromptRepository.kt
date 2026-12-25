@@ -5,6 +5,9 @@ import android.content.SharedPreferences
 import com.example.data.local.GuestPromptDao
 import com.example.data.local.GuestPromptDatabase
 import com.example.data.local.GuestPromptEntity
+import com.example.data.model.AiJudgePolicy
+import com.example.data.model.JudgeVerdict
+import com.example.data.model.MinimalJsonCodec
 import com.example.data.model.PromptCategory
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptNotFoundException
@@ -266,6 +269,45 @@ class GuestPromptRepository(
                 id = promptId,
                 lastOutput = safeOutput,
                 lastLatencyMs = safeLatency,
+                updatedAtMillis = clock(),
+            )
+            if (updated == 0) {
+                Result.failure(PromptNotFoundException("This prompt no longer exists"))
+            } else {
+                Result.success(Unit)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun saveJudgeEvaluation(
+        promptId: String,
+        score: Double,
+        verdict: String,
+        critique: List<String>,
+        latencyMs: Int,
+        modelUsed: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            require(promptId.isNotBlank()) { "Prompt ID is missing." }
+            val safeScore = PromptItem.clampRatingToHalfStep(score)
+            val safeVerdict = JudgeVerdict.fromRaw(verdict, safeScore).label
+            val safeCritiqueJson = MinimalJsonCodec.encodeStringList(
+                AiJudgePolicy.sanitizeCritique(critique),
+            )
+            val safeLatency = latencyMs.coerceIn(0, PromptItem.MAX_LATENCY_MS)
+            val safeModel = modelUsed.trim().take(AiJudgePolicy.MAX_MODEL_NAME_LEN)
+
+            val updated = dao.updateJudgeEvaluation(
+                id = promptId,
+                judgeScore = safeScore,
+                judgeVerdict = safeVerdict,
+                judgeCritiqueJson = safeCritiqueJson,
+                judgeLatencyMs = safeLatency,
+                judgeModel = safeModel,
                 updatedAtMillis = clock(),
             )
             if (updated == 0) {

@@ -51,4 +51,20 @@
     <string name="guest_upgrade_import">Import local prompts to account</string>
     <string name="guest_upgrade_note">Nothing is wiped or uploaded until Google Sign-In succeeds.</string>
     <string name="guest_upgrade_importing">Importing local prompts…</string>
+    <string name="rate_with_ai_judge">Rate with AI Judge</string>
+    <string name="judging_in_progress">Judging output…</string>
+    <string name="enhance_from_critique">Enhance from Critique</string>
+    <string name="enhancing_in_progress">Drafting revision…</string>
+    <string name="save_as_new_version">Save as New Version</string>
+    <string name="form_new_version_title">New Enhanced Version</string>
+    <string name="guest_judge_gate_message">Sign in with Google to run AI Judge ratings and critique-driven prompt enhancements.</string>
+    <string name="cd_expand_findings">Expand AI Judge findings</string>
+    <string name="cd_collapse_findings">Collapse AI Judge findings</string>
+    <string name="draft_from_idea">Draft from Idea</string>
+    <string name="draft_from_idea_subtitle">Turn rough notes into an editable prompt template</string>
+    <string name="generate_prompt">Generate Prompt</string>
+    <string name="generate_local_draft">Draft Locally</string>
+    <string name="generating_prompt">Synthesizing draft…</string>
+    <string name="new_from_idea">New from Idea</string>
+    <string name="cd_toggle_idea_drafter">Toggle Draft from Idea panel</string>
 </resources>

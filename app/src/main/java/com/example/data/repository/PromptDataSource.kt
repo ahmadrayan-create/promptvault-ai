@@ -49,6 +49,20 @@ interface PromptDataSource {
         latencyMs: Int,
     ): Result<Unit>
 
+    /**
+     * AI Judge path (atomic partial update): mutates ONLY `judgeScore`, `judgeVerdict`,
+     * `judgeCritique`, `judgeLatencyMs`, `judgeModel`, and `updatedAt`.
+     * Never overwrites manual `rating`, prompt wording, `lastOutput`, or `lastLatencyMs`.
+     */
+    suspend fun saveJudgeEvaluation(
+        promptId: String,
+        score: Double,
+        verdict: String,
+        critique: List<String>,
+        latencyMs: Int,
+        modelUsed: String,
+    ): Result<Unit>
+
     suspend fun deletePrompt(promptId: String): Result<Unit>
 
     suspend fun documentExists(promptId: String): Result<Boolean>

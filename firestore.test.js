@@ -233,7 +233,66 @@ test("Split update paths: Edit Prompt and Save Snapshot enforced separately", as
   await assertFails(
     docRef.update({
       userId: BOB_UID,
-      updatedAt: new Date(Date.now() - 200),
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Valid Save Judge Evaluation update (ONLY judge fields + updatedAt)
+  await assertSucceeds(
+    docRef.update({
+      judgeScore: 3.5,
+      judgeVerdict: "Needs Work",
+      judgeCritique: ["Add explicit output length cap", "Handle empty input"],
+      judgeLatencyMs: 920,
+      judgeModel: "gemini-4-hydrogen",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Reject judge update attempting to overwrite human manual rating or promptText
+  await assertFails(
+    docRef.update({
+      judgeScore: 2.0,
+      judgeVerdict: "Fail",
+      rating: 2.0,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      judgeScore: 4.0,
+      judgeVerdict: "Pass",
+      lastOutput: "Forged",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Reject edit update attempting to forge judge fields
+  await assertFails(
+    docRef.update({
+      title: "Forge Judge On Edit",
+      judgeScore: 5.0,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Reject invalid judge verdict, non-0.5 score step, or > 6 critique items
+  await assertFails(
+    docRef.update({
+      judgeVerdict: "Approved",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      judgeScore: 3.3,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    docRef.update({
+      judgeCritique: ["1", "2", "3", "4", "5", "6", "7"],
+      updatedAt: new Date(Date.now() - 100),
     })
   );
 });

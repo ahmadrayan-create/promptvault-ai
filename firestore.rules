@@ -33,6 +33,11 @@ service cloud.firestore {
              ((data.rating * 2) % 1) == 0 &&
              (!('lastOutput' in data) || data.lastOutput == null || (data.lastOutput is string && data.lastOutput.size() <= 100000)) &&
              (!('lastLatencyMs' in data) || data.lastLatencyMs == null || (data.lastLatencyMs is int && data.lastLatencyMs >= 0 && data.lastLatencyMs <= 600000)) &&
+             (!('judgeScore' in data) || data.judgeScore == null || (data.judgeScore is number && data.judgeScore >= 1.0 && data.judgeScore <= 5.0 && ((data.judgeScore * 2) % 1) == 0)) &&
+             (!('judgeVerdict' in data) || data.judgeVerdict == null || (data.judgeVerdict in ['Pass', 'Needs Work', 'Fail'])) &&
+             (!('judgeCritique' in data) || (data.judgeCritique is list && data.judgeCritique.size() <= 6)) &&
+             (!('judgeLatencyMs' in data) || data.judgeLatencyMs == null || (data.judgeLatencyMs is int && data.judgeLatencyMs >= 0 && data.judgeLatencyMs <= 600000)) &&
+             (!('judgeModel' in data) || data.judgeModel == null || (data.judgeModel is string && data.judgeModel.size() <= 100)) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
@@ -40,12 +45,21 @@ service cloud.firestore {
       let changed = incoming().diff(existing()).affectedKeys();
       return changed.hasOnly([
         'title', 'category', 'promptText', 'versionNotes', 'rating', 'updatedAt'
-      ]) && !changed.hasAny(['lastOutput', 'lastLatencyMs']);
+      ]) && !changed.hasAny([
+        'lastOutput', 'lastLatencyMs',
+        'judgeScore', 'judgeVerdict', 'judgeCritique', 'judgeLatencyMs', 'judgeModel'
+      ]);
     }
 
     function isSaveSnapshotAction() {
       return incoming().diff(existing()).affectedKeys().hasOnly([
         'lastOutput', 'lastLatencyMs', 'updatedAt'
+      ]);
+    }
+
+    function isSaveJudgeAction() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'judgeScore', 'judgeVerdict', 'judgeCritique', 'judgeLatencyMs', 'judgeModel', 'updatedAt'
       ]);
     }
 
@@ -60,7 +74,9 @@ service cloud.firestore {
                        incoming().keys().hasAll(['userId', 'title', 'category', 'promptText', 'rating', 'updatedAt']) &&
                        incoming().keys().hasOnly([
                          'userId', 'title', 'category', 'promptText', 'versionNotes',
-                         'rating', 'lastOutput', 'lastLatencyMs', 'updatedAt'
+                         'rating', 'lastOutput', 'lastLatencyMs',
+                         'judgeScore', 'judgeVerdict', 'judgeCritique', 'judgeLatencyMs', 'judgeModel',
+                         'updatedAt'
                        ]) &&
                        isValidPrompt(incoming());
 
@@ -69,7 +85,7 @@ service cloud.firestore {
                        isValidPrompt(incoming()) &&
                        existing().userId == request.auth.uid &&
                        incoming().userId == existing().userId &&
-                       (isEditPromptAction() || isSaveSnapshotAction());
+                       (isEditPromptAction() || isSaveSnapshotAction() || isSaveJudgeAction());
 
       allow delete: if isSignedIn() && isValidId(promptId) && existing().userId == request.auth.uid;
     }

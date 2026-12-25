@@ -82,6 +82,7 @@ import com.example.ui.components.FloatingCreateDock
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.GuestModeBadge
 import com.example.ui.components.GuestModeSyncBanner
+import com.example.ui.components.JudgeScoreBadge
 import com.example.ui.components.LatencyBadge
 import com.example.ui.components.OfflineStatusBanner
 import com.example.ui.components.RatingBadge
@@ -660,6 +661,13 @@ private fun PromptBentoCard(
                 isUncategorized = prompt.isUncategorized,
             )
             RatingBadge(rating = prompt.safeRating())
+            if (prompt.judgeScore != null) {
+                JudgeScoreBadge(
+                    score = prompt.judgeScore,
+                    verdict = prompt.judgeVerdict,
+                    compact = true,
+                )
+            }
             Spacer(modifier = Modifier.weight(1f))
             LatencyBadge(latencyMs = prompt.lastLatencyMs)
         }

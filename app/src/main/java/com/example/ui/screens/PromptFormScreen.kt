@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +34,7 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -60,17 +62,31 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.data.model.AiJudgePolicy
+import com.example.data.model.EvalErrorCategory
+import com.example.data.model.IdeaSynthesisPolicy
 import com.example.data.model.PromptCategory
+import com.example.data.model.PromptEnhancementPrefill
 import com.example.data.model.PromptFormValidator
 import com.example.data.model.PromptItem
 import com.example.data.model.PromptNotFoundException
+import com.example.data.model.SynthesisOutputFormat
+import com.example.data.model.SynthesisPersona
+import com.example.data.model.SynthesizedPromptDraft
+import com.example.data.network.GeminiEvalException
+import com.example.data.network.GeminiEvalService
+import com.example.data.network.RequestCoalescer
 import com.example.data.repository.PromptDataSource
 import com.example.data.repository.SessionScopeHolder
 import com.example.data.repository.friendlyFirestoreMessage
 import com.example.ui.components.AtmosphericBackground
+import com.example.ui.components.DraftFromIdeaCard
+import com.example.ui.components.EnhancementSummaryCard
 import com.example.ui.components.FrostedBentoCard
 import com.example.ui.components.OfflineStatusBanner
+import com.example.ui.components.PlaceholderPreviewStrip
 import com.example.ui.components.RatingBadge
+import com.example.ui.components.SynthesisInsightsStrip
 import androidx.compose.runtime.LaunchedEffect
 import com.example.ui.theme.CardHairline
 import com.example.ui.theme.IndigoPrimary
@@ -80,6 +96,7 @@ import com.example.ui.theme.InkSecondary
 import com.example.ui.theme.InkTertiary
 import com.example.ui.theme.MonoCodeStyle
 import com.example.ui.theme.SolidCardWhite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -96,30 +113,72 @@ data class PromptFormUiState(
     val titleError: String? = null,
     val promptError: String? = null,
     val isSaving: Boolean = false,
+    val isEnhancing: Boolean = false,
+    val availableCritique: List<String> = emptyList(),
+    val latestOutputForEnhance: String? = null,
+    val enhancementSourceTitle: String? = null,
+    val addressedFindings: List<String> = emptyList(),
+    // Idea-to-Prompt Synthesizer draft state (transient; never alters Firestore schema or manual rating).
+    val ideaText: String = "",
+    val selectedPersona: SynthesisPersona? = null,
+    val selectedOutputFormat: SynthesisOutputFormat? = null,
+    val isSynthesizing: Boolean = false,
+    val ideaExpanded: Boolean = false,
+    val synthesisError: String? = null,
+    val synthesisErrorRequiresReauth: Boolean = false,
+    val synthesisAssumptions: List<String> = emptyList(),
+    val synthesisDetectedVariables: List<String> = emptyList(),
+    val synthesisCompletenessHints: List<String> = emptyList(),
+    val synthesisIsLocalFallback: Boolean = false,
+    val synthesisSourceModel: String? = null,
 ) {
     val isEditMode: Boolean get() = editingPromptId != null
+    val isNewEnhancedVersion: Boolean get() = editingPromptId == null && enhancementSourceTitle != null
 }
 
 class PromptFormViewModel(
     private val repository: PromptDataSource,
     initialPrompt: PromptItem?,
     private val sessionScopeHolder: SessionScopeHolder? = null,
+    enhancementPrefill: PromptEnhancementPrefill? = null,
+    private val evalService: GeminiEvalService? = null,
+    openIdeaDraftExpanded: Boolean = false,
 ) : ViewModel() {
 
     private val activeScope = sessionScopeHolder?.scope ?: viewModelScope
+    private val enhanceCoalescer = RequestCoalescer()
+    private val synthesisCoalescer = RequestCoalescer()
 
     private val _uiState = MutableStateFlow(
-        if (initialPrompt != null) {
-            PromptFormUiState(
+        when {
+            enhancementPrefill != null -> PromptFormUiState(
+                editingPromptId = null, // Always save critique-driven enhancement as a NEW version.
+                title = AiJudgePolicy.suggestNextVersionTitle(enhancementPrefill.sourcePrompt.title),
+                category = enhancementPrefill.sourcePrompt.resolvedCategory(),
+                promptText = enhancementPrefill.revisedPromptText,
+                versionNotes = enhancementPrefill.suggestedVersionNotes,
+                rating = enhancementPrefill.sourcePrompt.safeRating(), // Preserve manual rating untouched.
+                availableCritique = enhancementPrefill.originalCritique,
+                latestOutputForEnhance = enhancementPrefill.sourcePrompt.lastOutput,
+                enhancementSourceTitle = enhancementPrefill.sourcePrompt.title,
+                addressedFindings = enhancementPrefill.addressedFindings,
+                synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(enhancementPrefill.revisedPromptText),
+                synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(enhancementPrefill.revisedPromptText),
+            )
+            initialPrompt != null -> PromptFormUiState(
                 editingPromptId = initialPrompt.id,
                 title = initialPrompt.title,
                 category = initialPrompt.resolvedCategory(),
                 promptText = initialPrompt.promptText,
                 versionNotes = initialPrompt.versionNotes,
                 rating = initialPrompt.safeRating(),
+                availableCritique = initialPrompt.judgeCritique,
+                latestOutputForEnhance = initialPrompt.lastOutput,
+                ideaExpanded = openIdeaDraftExpanded,
+                synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(initialPrompt.promptText),
+                synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(initialPrompt.promptText),
             )
-        } else {
-            PromptFormUiState()
+            else -> PromptFormUiState(ideaExpanded = openIdeaDraftExpanded)
         },
     )
     val uiState: StateFlow<PromptFormUiState> = _uiState.asStateFlow()
@@ -128,7 +187,7 @@ class PromptFormViewModel(
     val missingPromptMessage: StateFlow<String?> = _missingPromptMessage.asStateFlow()
 
     init {
-        val editId = initialPrompt?.id
+        val editId = if (enhancementPrefill == null) initialPrompt?.id else null
         if (!editId.isNullOrBlank()) {
             activeScope.launch {
                 val existsResult = repository.documentExists(editId)
@@ -152,7 +211,15 @@ class PromptFormViewModel(
     }
 
     fun onPromptTextChange(value: String) {
-        _uiState.update { it.copy(promptText = value.take(PromptItem.MAX_PROMPT_LEN), promptError = null) }
+        val clean = value.take(PromptItem.MAX_PROMPT_LEN)
+        _uiState.update {
+            it.copy(
+                promptText = clean,
+                promptError = null,
+                synthesisDetectedVariables = IdeaSynthesisPolicy.extractVariables(clean),
+                synthesisCompletenessHints = IdeaSynthesisPolicy.analyzeCompleteness(clean),
+            )
+        }
     }
 
     fun onVersionNotesChange(value: String) {
@@ -162,6 +229,141 @@ class PromptFormViewModel(
     fun onRatingChange(rawValue: Float) {
         val snapped = PromptItem.clampRatingToHalfStep(rawValue.toDouble())
         _uiState.update { it.copy(rating = snapped) }
+    }
+
+    fun onIdeaTextChange(value: String) {
+        _uiState.update {
+            it.copy(
+                ideaText = value.take(IdeaSynthesisPolicy.MAX_IDEA_LEN),
+                synthesisError = null,
+                synthesisErrorRequiresReauth = false,
+            )
+        }
+    }
+
+    fun onToggleIdeaExpanded() {
+        _uiState.update { it.copy(ideaExpanded = !it.ideaExpanded) }
+    }
+
+    fun onTogglePersona(persona: SynthesisPersona) {
+        _uiState.update {
+            it.copy(selectedPersona = if (it.selectedPersona == persona) null else persona)
+        }
+    }
+
+    fun onToggleOutputFormat(format: SynthesisOutputFormat) {
+        _uiState.update {
+            it.copy(selectedOutputFormat = if (it.selectedOutputFormat == format) null else format)
+        }
+    }
+
+    /**
+     * Synthesizes an editable prompt draft from raw idea text using `RequestCoalescer` and
+     * `SessionScopeHolder`. In Guest Mode (or when no live evaluator is attached), runs the
+     * deterministic local builder with zero cloud calls. Always sets `editingPromptId = null`,
+     * preserves manual `rating`, and never auto-saves.
+     */
+    fun synthesizeFromIdea(
+        onMessage: (String) -> Unit,
+        onReauthRequired: () -> Unit = {},
+    ) {
+        val current = _uiState.value
+        val cleanIdea = current.ideaText.trim()
+        if (cleanIdea.isEmpty()) {
+            _uiState.update { it.copy(synthesisError = "Enter a rough idea first.") }
+            return
+        }
+        if (current.isSaving) return
+
+        val service = evalService
+        if (repository.isLocalOnly || service == null) {
+            val localDraft = IdeaSynthesisPolicy.buildDeterministicFallback(
+                rawIdea = cleanIdea,
+                persona = current.selectedPersona,
+                outputFormat = current.selectedOutputFormat,
+            )
+            applySynthesizedDraft(localDraft)
+            onMessage("Drafted locally (sign in with Google for live Gemini synthesis).")
+            return
+        }
+
+        val token = synthesisCoalescer.tryAcquire() ?: return
+        _uiState.update {
+            it.copy(
+                isSynthesizing = true,
+                synthesisError = null,
+                synthesisErrorRequiresReauth = false,
+            )
+        }
+
+        activeScope.launch {
+            try {
+                val draft = service.runIdeaSynthesis(
+                    rawIdea = cleanIdea,
+                    persona = current.selectedPersona,
+                    outputFormat = current.selectedOutputFormat,
+                    sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
+                    onFallback = { fallbackModel ->
+                        if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
+                            onMessage("Synthesizer switched to $fallbackModel.")
+                        }
+                    },
+                )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                applySynthesizedDraft(draft)
+                onMessage(
+                    if (draft.isLocalFallback) {
+                        "Used local template fallback. Review draft before saving."
+                    } else {
+                        "Draft ready. Review assumptions and tap Save Prompt."
+                    },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiEvalException) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                _uiState.update {
+                    it.copy(
+                        synthesisError = e.message,
+                        synthesisErrorRequiresReauth = e.requiresReauth,
+                    )
+                }
+                if (e.requiresReauth) onReauthRequired()
+                if (e.category != EvalErrorCategory.OFFLINE) onMessage(e.message)
+            } catch (_: Exception) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                val msg = "Could not synthesize prompt from idea. Please try again."
+                _uiState.update { it.copy(synthesisError = msg, synthesisErrorRequiresReauth = false) }
+                onMessage(msg)
+            } finally {
+                synthesisCoalescer.release(token)
+                _uiState.update { it.copy(isSynthesizing = false) }
+            }
+        }
+    }
+
+    private fun applySynthesizedDraft(draft: SynthesizedPromptDraft) {
+        _uiState.update { state ->
+            state.copy(
+                // Always load synthesized output as a new editable draft; never overwrite existing prompts or snapshots.
+                editingPromptId = null,
+                title = draft.suggestedTitle,
+                category = draft.suggestedCategory,
+                promptText = draft.suggestedPromptText,
+                versionNotes = draft.suggestedVersionNotes,
+                // Preserve state.rating untouched.
+                titleError = null,
+                promptError = null,
+                ideaExpanded = false,
+                synthesisError = null,
+                synthesisErrorRequiresReauth = false,
+                synthesisAssumptions = draft.assumptions,
+                synthesisDetectedVariables = draft.detectedVariables,
+                synthesisCompletenessHints = draft.completenessHints,
+                synthesisIsLocalFallback = draft.isLocalFallback,
+                synthesisSourceModel = draft.sourceModel,
+            )
+        }
     }
 
     fun save(
@@ -226,6 +428,70 @@ class PromptFormViewModel(
             }
         }
     }
+
+    /**
+     * Generates a critique-driven revision right from `PromptFormScreen` and switches the form
+     * into a **Save as New Version** draft (`editingPromptId = null`) so the original stays intact.
+     */
+    fun enhanceFromCritique(
+        onMessage: (String) -> Unit,
+        onReauthRequired: () -> Unit = {},
+    ) {
+        val service = evalService
+        if (service == null || repository.isLocalOnly) {
+            onMessage("Sign in with Google to run AI Judge ratings and critique-driven prompt enhancements.")
+            return
+        }
+        val current = _uiState.value
+        if (current.availableCritique.isEmpty() || current.isSaving) {
+            onMessage("Run AI Judge in Test Bench first to gather critique findings.")
+            return
+        }
+        val token = enhanceCoalescer.tryAcquire() ?: return
+        _uiState.update { it.copy(isEnhancing = true) }
+
+        activeScope.launch {
+            try {
+                val draft = service.runPromptEnhancement(
+                    promptText = current.promptText,
+                    latestOutput = current.latestOutputForEnhance,
+                    judgeCritique = current.availableCritique,
+                    sessionGuard = { sessionScopeHolder?.isSessionActive ?: true },
+                    onFallback = { fallbackModel ->
+                        if (sessionScopeHolder == null || sessionScopeHolder.isSessionActive) {
+                            onMessage("Enhancer switched to $fallbackModel.")
+                        }
+                    },
+                )
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                _uiState.update { state ->
+                    state.copy(
+                        editingPromptId = null, // Preserve original prompt; save as NEW version.
+                        title = AiJudgePolicy.suggestNextVersionTitle(state.title),
+                        promptText = draft.revisedPromptText,
+                        versionNotes = draft.suggestedVersionNotes,
+                        enhancementSourceTitle = state.enhancementSourceTitle ?: state.title,
+                        addressedFindings = draft.addressedFindings,
+                        titleError = null,
+                        promptError = null,
+                    )
+                }
+                onMessage("Draft ready. Review changes and tap Save as New Version.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiEvalException) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                if (e.requiresReauth) onReauthRequired()
+                onMessage(e.message)
+            } catch (_: Exception) {
+                if (sessionScopeHolder != null && !sessionScopeHolder.isSessionActive) return@launch
+                onMessage("Could not enhance prompt from critique. Please try again.")
+            } finally {
+                enhanceCoalescer.release(token)
+                _uiState.update { it.copy(isEnhancing = false) }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -240,6 +506,8 @@ fun PromptFormScreen(
     onPromptDeleted: (message: String) -> Unit = { msg ->
         onNavigateBack()
     },
+    onReauthRequired: () -> Unit = {},
+    onSignInRequested: () -> Unit = {},
     onShowMessage: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -304,13 +572,18 @@ fun PromptFormScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(
-                                if (state.isEditMode) R.string.form_edit_title else R.string.form_create_title,
+                                when {
+                                    state.isNewEnhancedVersion -> R.string.form_new_version_title
+                                    state.isEditMode -> R.string.form_edit_title
+                                    else -> R.string.form_create_title
+                                },
                             ),
                             style = MaterialTheme.typography.headlineMedium,
                             color = InkPrimary,
                         )
                         Text(
                             text = when {
+                                state.isNewEnhancedVersion -> "Saving creates a new prompt record; original stays intact"
                                 isGuestMode -> "Guest Mode — saved locally on this device"
                                 state.isEditMode -> "Saved snapshots stay intact when editing wording"
                                 else -> "Store template metadata & rating"
@@ -336,6 +609,86 @@ fun PromptFormScreen(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    if (state.enhancementSourceTitle != null) {
+                        EnhancementSummaryCard(
+                            sourceTitle = state.enhancementSourceTitle.orEmpty(),
+                            addressedFindings = state.addressedFindings,
+                        )
+                    } else {
+                        DraftFromIdeaCard(
+                            ideaText = state.ideaText,
+                            selectedPersona = state.selectedPersona,
+                            selectedOutputFormat = state.selectedOutputFormat,
+                            isExpanded = state.ideaExpanded,
+                            isSynthesizing = state.isSynthesizing,
+                            isSaving = state.isSaving,
+                            isGuestMode = isGuestMode,
+                            errorMessage = state.synthesisError,
+                            errorRequiresReauth = state.synthesisErrorRequiresReauth,
+                            onToggleExpanded = viewModel::onToggleIdeaExpanded,
+                            onIdeaTextChange = viewModel::onIdeaTextChange,
+                            onTogglePersona = viewModel::onTogglePersona,
+                            onToggleOutputFormat = viewModel::onToggleOutputFormat,
+                            onGenerateClick = {
+                                viewModel.synthesizeFromIdea(
+                                    onMessage = onShowMessage,
+                                    onReauthRequired = onReauthRequired,
+                                )
+                            },
+                            onSignInRequested = onSignInRequested,
+                        )
+                        SynthesisInsightsStrip(
+                            sourceModel = state.synthesisSourceModel,
+                            isLocalFallback = state.synthesisIsLocalFallback,
+                            assumptions = state.synthesisAssumptions,
+                            detectedVariables = state.synthesisDetectedVariables,
+                        )
+                    }
+
+                    if (state.enhancementSourceTitle == null &&
+                        state.availableCritique.isNotEmpty() &&
+                        state.isEditMode &&
+                        !isGuestMode
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.enhanceFromCritique(
+                                    onMessage = onShowMessage,
+                                    onReauthRequired = onReauthRequired,
+                                )
+                            },
+                            enabled = !state.isEnhancing && !state.isSaving && !state.isSynthesizing,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, IndigoPrimary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("form_enhance_from_critique_button"),
+                        ) {
+                            if (state.isEnhancing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = IndigoPrimary,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.enhancing_in_progress))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoFixHigh,
+                                    contentDescription = null,
+                                    tint = IndigoPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.enhance_from_critique),
+                                    color = IndigoPrimary,
+                                )
+                            }
+                        }
+                    }
+
                     FrostedBentoCard(
                         modifier = Modifier.fillMaxWidth(),
                         cornerRadius = 24.dp,
@@ -477,6 +830,13 @@ fun PromptFormScreen(
                             shape = RoundedCornerShape(16.dp),
                             colors = formFieldColors(),
                         )
+                        if (state.promptText.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            PlaceholderPreviewStrip(
+                                detectedVariables = state.synthesisDetectedVariables,
+                                completenessHints = state.synthesisCompletenessHints,
+                            )
+                        }
                     }
 
                     // Rating card
@@ -568,7 +928,11 @@ fun PromptFormScreen(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.save_prompt))
+                            Text(
+                                text = stringResource(
+                                    if (state.isNewEnhancedVersion) R.string.save_as_new_version else R.string.save_prompt,
+                                ),
+                            )
                         }
                     }
 

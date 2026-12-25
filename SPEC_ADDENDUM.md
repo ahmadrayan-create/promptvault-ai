@@ -119,4 +119,16 @@ The following additive enhancements extend beyond the locked 4-screen PDF specif
 
 If approved for a post-viva iteration, both must ship with updated `firestore.rules` schema validation and `firestore.test.js` emulator assertions before enabling in UI.
 
+---
+
+## 6. Approved Additions: Manual Rating vs. AI Judge vs. Versioned Enhancement
+
+| Concept | Storage & Fields | Write Path & Isolation | UX Rule |
+| :--- | :--- | :--- | :--- |
+| **Manual Rating** | `rating` (`1.0–5.0`, step `0.5`) | `isEditPromptAction()` (`PromptFormScreen`) | Controlled solely by the human author; AI features never overwrite it. |
+| **AI Judge Score** | `judgeScore?`, `judgeVerdict?` (`Pass` / `Needs Work` / `Fail`), `judgeCritique` (`List<String>`, max 6), `judgeLatencyMs?`, `judgeModel?` | `isSaveJudgeAction()` (`PromptRepository.saveJudgeEvaluation` transaction; Room `updateJudgeEvaluation` v2 via `MIGRATION_1_2`) | Structured JSON rubric call gated behind Google Sign-In; safe fallback parsing never crashes on malformed JSON. |
+| **Versioned Enhancement** | New `prompts` document (`editingPromptId = null`) | `createPrompt` via `PromptFormScreen` (**Save as New Version**) | Generated from `(promptText, latestOutput, judgeCritique)`; displays addressed findings and preserves the original prompt untouched. |
+| **Idea-to-Prompt Synthesizer** | Transient draft state only (`editingPromptId = null`); provenance stored in `versionNotes` | Zero changes to `firestore.rules` or Room `MIGRATION_1_2` | Collapsible **Draft from Idea** card on `PromptFormScreen` + **New from Idea** shortcut on `TestBenchScreen`; Firebase AI Logic `Schema.obj` with deterministic local fallback (`local-deterministic`) in Guest Mode or on malformed JSON; live `{{variable}}` chips & non-blocking completeness hints; never auto-submits or overwrites manual `rating` or snapshots. |
+
+
 
